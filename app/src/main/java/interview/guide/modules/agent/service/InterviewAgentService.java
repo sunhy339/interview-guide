@@ -46,10 +46,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Locale;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiFunction;
 import java.util.function.Supplier;
 
@@ -95,9 +94,7 @@ public class InterviewAgentService {
     private final tools.jackson.databind.ObjectMapper objectMapper;
     private AgentRunStateService runStateService;
     private AgentRunEventService runEventService;
-    private final Set<String> activeSessions = ConcurrentHashMap.newKeySet();
-    private final Map<String, Sinks.One<Void>> cancellationSignals = new ConcurrentHashMap<>();
-    private final Map<String, AgentTaskHandle> activeTasks = new ConcurrentHashMap<>();
+    private AgentRunCoordinator runCoordinator = new AgentRunCoordinator();
 
     public InterviewAgentService(
         AgentContextService agentContextService,
@@ -185,6 +182,14 @@ public class InterviewAgentService {
         this.runEventService = runEventService;
     }
 
+    /** 运行协调器（支持可选 Redis 分布式租约与跨实例取消）。 */
+    @Autowired(required = false)
+    void setRunCoordinator(AgentRunCoordinator runCoordinator) {
+        if (runCoordinator != null) {
+            this.runCoordinator = runCoordinator;
+        }
+    }
+
     /**
      * 执行一次面试教练任务并以 SSE 事件流返回结果。
      */
@@ -221,17 +226,16 @@ public class InterviewAgentService {
             Flux.defer(() -> {
             String activeKey = preparedRequest.agentSessionId() == null || preparedRequest.agentSessionId().isBlank()
                 ? sessionId : preparedRequest.agentSessionId();
-            if (!activeSessions.add(activeKey)) {
+            if (!runCoordinator.tryAcquire(activeKey)) {
                 return Flux.just(AgentStreamEvent.error("当前面试已有一个 Agent 任务正在执行，请等待完成后再试"));
             }
-            Sinks.One<Void> cancellationSignal = Sinks.one();
-            cancellationSignals.put(activeKey, cancellationSignal);
+            Sinks.One<Void> cancellationSignal = runCoordinator.registerCancellationSignal(activeKey);
             Long preparedAssistantMessageId = null;
             AgentMetrics.RunTracker runTracker = agentMetrics.startRun(
                 retryProperties.getMaxModelCallsPerRun(), retryProperties.getMaxToolCallsPerRun(),
                 retryProperties.getMaxTotalTokensPerRun(), retryProperties.getMaxCostPerRun()
             );
-            AtomicReference<AgentTaskHandle> taskHandleRef = new AtomicReference<>();
+            AtomicReference<AgentRunCoordinator.AgentTaskHandle> taskHandleRef = new AtomicReference<>();
             AtomicReference<String> activeAgentSessionKeyRef = new AtomicReference<>(activeKey);
             AtomicReference<String> preparedRunIdRef = new AtomicReference<>();
             try {
@@ -280,7 +284,7 @@ public class InterviewAgentService {
                 );
                 preparedAssistantMessageId = preparedMessage.assistantMessageId();
                 preparedRunIdRef.set(preparedMessage.runId());
-                AgentTaskHandle taskHandle = new AgentTaskHandle(
+                AgentRunCoordinator.AgentTaskHandle taskHandle = new AgentRunCoordinator.AgentTaskHandle(
                     preparedMessage.assistantMessageId(), preparedMessage.runId(), cancellationSignal
                 );
                 taskHandleRef.set(taskHandle);
@@ -305,7 +309,8 @@ public class InterviewAgentService {
                     intentDecision.route().name(),
                     context.sources().isEmpty() ? "no-sources" : "sources-loaded"
                 );
-                activeTasks.put(resolvedAgentSessionId, taskHandle);
+                recordContextSnapshot(runTracker, context);
+                runCoordinator.registerTask(resolvedAgentSessionId, taskHandle);
                 persistRunProgress(
                     preparedMessage.assistantMessageId(), "context", "running", null,
                     preparedMessage.runId()
@@ -319,7 +324,7 @@ public class InterviewAgentService {
                 );
                 // SSE 断开后不缓存全部 token；最终答案由 AgentConversationService 持久化。
                 return Flux.create(emitter -> {
-                    taskHandle.subscription = workflow.subscribe(
+                    taskHandle.attachSubscription(workflow.subscribe(
                         emitter::next,
                         error -> {
                             log.error("面试教练 Agent 后台任务失败: sessionId={}, agentSessionId={}",
@@ -330,7 +335,7 @@ public class InterviewAgentService {
                             emitter.complete();
                         },
                         emitter::complete
-                    );
+                    ));
                 }, FluxSink.OverflowStrategy.BUFFER);
             } catch (Throwable error) {
                 if (preparedAssistantMessageId != null) {
@@ -338,15 +343,9 @@ public class InterviewAgentService {
                     agentProgressWriter.finish(preparedAssistantMessageId);
                 }
                 agentMetrics.finishRun(runTracker, "failure");
-                activeSessions.remove(activeKey);
-                cancellationSignals.remove(activeKey, cancellationSignal);
-                AgentTaskHandle taskHandle = taskHandleRef.get();
-                String cleanupKey = activeAgentSessionKeyRef.get();
-                if (taskHandle == null) {
-                    activeTasks.remove(cleanupKey);
-                } else {
-                    activeTasks.remove(cleanupKey, taskHandle);
-                }
+                runCoordinator.release(
+                    activeKey, activeAgentSessionKeyRef.get(), cancellationSignal, taskHandleRef.get()
+                );
                 return Flux.error(error);
             }
         })
@@ -365,12 +364,11 @@ public class InterviewAgentService {
         String activeKey = recoveredRun == null || recoveredRun.agentSessionId() == null
             ? recoveredRun == null ? null : recoveredRun.interviewSessionId()
             : recoveredRun.agentSessionId();
-        if (recoveredRun == null || !activeSessions.add(activeKey)) {
+        if (recoveredRun == null || !runCoordinator.tryAcquire(activeKey)) {
             return;
         }
         Mono.fromRunnable(() -> {
-            Sinks.One<Void> cancellationSignal = Sinks.one();
-            cancellationSignals.put(activeKey, cancellationSignal);
+            Sinks.One<Void> cancellationSignal = runCoordinator.registerCancellationSignal(activeKey);
             AgentMetrics.RunTracker runTracker = agentMetrics.startRun(
                 retryProperties.getMaxModelCallsPerRun(), retryProperties.getMaxToolCallsPerRun(),
                 retryProperties.getMaxTotalTokensPerRun(), retryProperties.getMaxCostPerRun()
@@ -382,10 +380,10 @@ public class InterviewAgentService {
                 recoveredRun.agentSessionId(),
                 recoveredRun.runId()
             );
-            AgentTaskHandle taskHandle = new AgentTaskHandle(
+            AgentRunCoordinator.AgentTaskHandle taskHandle = new AgentRunCoordinator.AgentTaskHandle(
                 recoveredRun.assistantMessageId(), recoveredRun.runId(), cancellationSignal
             );
-            activeTasks.put(activeKey, taskHandle);
+            runCoordinator.registerTask(activeKey, taskHandle);
             try {
                 // 恢复时同样区分“送给模型的净化文本”和“工具授权校验的原始用户意图”。
                 String userIntentMessage = recoveredRun.userContent();
@@ -429,6 +427,7 @@ public class InterviewAgentService {
                     runTracker, "CONTEXT_BUILT", "agent-context", intentDecision.route().name(),
                     context.sources().isEmpty() ? "no-sources" : "sources-loaded"
                 );
+                recordContextSnapshot(runTracker, context);
                 AgentConversationService.PreparedMessage prepared = new AgentConversationService.PreparedMessage(
                     recoveredRun.assistantMessageId(), null, recoveredRun.runId(), recoveredRun.agentSessionId()
                 );
@@ -447,18 +446,16 @@ public class InterviewAgentService {
                         recoveredRun.loopTrace()
                     ), null
                 );
-                taskHandle.subscription = workflow.subscribe(
+                taskHandle.attachSubscription(workflow.subscribe(
                     ignored -> { },
                     error -> log.error("Agent 启动恢复任务失败: sessionId={}", recoveredRun.interviewSessionId(), error),
                     () -> log.info("Agent 启动恢复任务完成: sessionId={}", recoveredRun.interviewSessionId())
-                );
+                ));
             } catch (Throwable error) {
                 failPreparedMessage(recoveredRun.assistantMessageId(), error, recoveredRun.runId());
                 agentProgressWriter.finish(recoveredRun.assistantMessageId());
                 agentMetrics.finishRun(runTracker, "failure");
-                activeSessions.remove(activeKey);
-                cancellationSignals.remove(activeKey, cancellationSignal);
-                activeTasks.remove(activeKey, taskHandle);
+                runCoordinator.release(activeKey, activeKey, cancellationSignal, taskHandle);
                 log.warn("Agent 启动恢复准备失败: sessionId={}", recoveredRun.interviewSessionId(), error);
             }
         }).subscribeOn(Schedulers.boundedElastic()).subscribe();
@@ -480,20 +477,19 @@ public class InterviewAgentService {
         String activeKey = resume == null || resume.agentSessionId() == null
             ? resume == null ? null : resume.interviewSessionId()
             : resume.agentSessionId();
-        if (resume == null || activeKey == null || activeKey.isBlank() || !activeSessions.add(activeKey)) {
+        if (resume == null || activeKey == null || activeKey.isBlank() || !runCoordinator.tryAcquire(activeKey)) {
             return;
         }
         Mono.fromRunnable(() -> {
-            Sinks.One<Void> cancellationSignal = Sinks.one();
-            cancellationSignals.put(activeKey, cancellationSignal);
+            Sinks.One<Void> cancellationSignal = runCoordinator.registerCancellationSignal(activeKey);
             AgentMetrics.RunTracker runTracker = agentMetrics.startRun(
                 retryProperties.getMaxModelCallsPerRun(), retryProperties.getMaxToolCallsPerRun(),
                 retryProperties.getMaxTotalTokensPerRun(), retryProperties.getMaxCostPerRun()
             );
-            AgentTaskHandle taskHandle = new AgentTaskHandle(
+            AgentRunCoordinator.AgentTaskHandle taskHandle = new AgentRunCoordinator.AgentTaskHandle(
                 resume.assistantMessageId(), resume.runId(), cancellationSignal
             );
-            activeTasks.put(activeKey, taskHandle);
+            runCoordinator.registerTask(activeKey, taskHandle);
             try {
                 String originalUserContent = resume.userContent() == null ? "" : resume.userContent();
                 String approvalMessage = buildApprovalResumeMessage(resume);
@@ -561,18 +557,16 @@ public class InterviewAgentService {
                     historyMessages, context, prepared, cancellationSignal, taskHandle, runTracker,
                     resumeDecision, null, buildApprovalFallback(resume)
                 );
-                taskHandle.subscription = workflow.subscribe(
+                taskHandle.attachSubscription(workflow.subscribe(
                     ignored -> { },
                     error -> log.error("Agent 审批续跑失败: agentSessionId={}", resume.agentSessionId(), error),
                     () -> log.info("Agent 审批续跑完成: agentSessionId={}", resume.agentSessionId())
-                );
+                ));
             } catch (Throwable error) {
                 failPreparedMessage(resume.assistantMessageId(), error, resume.runId());
                 agentProgressWriter.finish(resume.assistantMessageId());
                 agentMetrics.finishRun(runTracker, "failure");
-                activeSessions.remove(activeKey);
-                cancellationSignals.remove(activeKey, cancellationSignal);
-                activeTasks.remove(activeKey, taskHandle);
+                runCoordinator.release(activeKey, activeKey, cancellationSignal, taskHandle);
                 log.warn("Agent 审批续跑准备失败: agentSessionId={}", resume.agentSessionId(), error);
             }
         }).subscribeOn(Schedulers.boundedElastic()).subscribe();
@@ -676,7 +670,7 @@ public class InterviewAgentService {
         AgentContextService.AgentContext context,
         AgentConversationService.PreparedMessage preparedMessage,
         Sinks.One<Void> cancellationSignal,
-        AgentTaskHandle taskHandle,
+        AgentRunCoordinator.AgentTaskHandle taskHandle,
         AgentMetrics.RunTracker runTracker,
         AgentIntentRouter.Decision intentDecision,
         LoopResumeState resumeState,
@@ -983,9 +977,7 @@ public class InterviewAgentService {
             ))
             .doFinally(signal -> {
                 agentProgressWriter.finish(preparedMessage.assistantMessageId());
-                activeSessions.remove(agentSessionId);
-                cancellationSignals.remove(agentSessionId, cancellationSignal);
-                activeTasks.remove(agentSessionId, taskHandle);
+                runCoordinator.release(agentSessionId, agentSessionId, cancellationSignal, taskHandle);
             });
     }
 
@@ -1121,62 +1113,50 @@ public class InterviewAgentService {
         );
     }
 
-    /** 发出服务端取消信号；如果任务不在当前实例，数据库取消仍由会话服务负责。 */
+    /** 发出服务端取消信号；如果任务不在当前实例，会写入分布式取消标记并由会话服务持久化。 */
     public boolean cancel(String sessionId) {
-        AgentTaskHandle taskHandle = activeTasks.get(sessionId);
-        if (taskHandle != null) {
-            // 规划阶段也可能尚未进入模型流，因此取消必须在这里持久化一次；
-            // 会话服务会用运行状态栅栏忽略后续迟到的取消事件。
-            boolean shouldPersistCancellation = taskHandle.markCancellationPersisted();
-            taskHandle.cancel();
-            if (shouldPersistCancellation) {
-                agentConversationService.cancelMessage(
-                    taskHandle.assistantMessageId, "", taskHandle.runId
-                );
+        return runCoordinator.cancel(sessionId, new AgentRunCoordinator.CancelPersistenceCallback() {
+            @Override
+            public void persistCancellation(Long assistantMessageId, String runId) {
+                agentConversationService.cancelMessage(assistantMessageId, "", runId);
             }
-            agentProgressWriter.finish(taskHandle.assistantMessageId);
-            return true;
-        }
-        Sinks.One<Void> signal = cancellationSignals.get(sessionId);
-        return signal != null && signal.tryEmitEmpty().isSuccess();
+
+            @Override
+            public void finishProgress(Long assistantMessageId) {
+                agentProgressWriter.finish(assistantMessageId);
+            }
+        });
     }
 
     /** 恢复扫描前排除本实例仍在正常执行的任务，避免本地任务被自己换发 runId。 */
     public boolean isLocallyActive(String sessionId) {
-        return sessionId != null && activeSessions.contains(sessionId);
+        return runCoordinator.isLocallyActive(sessionId);
     }
 
     public boolean isLocallyActive(String interviewSessionId, String agentSessionId) {
-        return isLocallyActive(interviewSessionId) || isLocallyActive(agentSessionId);
+        return runCoordinator.isLocallyActive(interviewSessionId, agentSessionId);
     }
 
-    private static final class AgentTaskHandle {
-        private final Long assistantMessageId;
-        private final String runId;
-        private final Sinks.One<Void> cancellationSignal;
-        private final AtomicBoolean cancellationPersisted = new AtomicBoolean();
-        private volatile Disposable subscription;
-
-        private AgentTaskHandle(
-            Long assistantMessageId, String runId, Sinks.One<Void> cancellationSignal
-        ) {
-            this.assistantMessageId = assistantMessageId;
-            this.runId = runId;
-            this.cancellationSignal = cancellationSignal;
+    private void recordContextSnapshot(
+        AgentMetrics.RunTracker runTracker, AgentContextService.AgentContext context
+    ) {
+        if (runEventService == null) {
+            return;
         }
-
-        private boolean cancel() {
-            cancellationSignal.tryEmitEmpty();
-            Disposable current = subscription;
-            if (current != null) {
-                current.dispose();
-                return true;
-            }
-            return false;
-        }
-
-        private boolean markCancellationPersisted() {
-            return cancellationPersisted.compareAndSet(false, true);
+        try {
+            AgentContextFingerprint snapshot = AgentContextFingerprint.compute(context);
+            runEventService.append(
+                runTracker,
+                "CONTEXT_SNAPSHOT",
+                null,
+                null,
+                null,
+                null,
+                null,
+                snapshot.toTraceSummary()
+            );
+        } catch (RuntimeException error) {
+            log.debug("记录上下文快照事件失败，忽略继续主流程", error);
         }
     }
 
@@ -1279,9 +1259,13 @@ public class InterviewAgentService {
 
     private Flux<Boolean> monitorRemoteCancellation(String sessionId, String agentSessionId, String runId) {
         return Flux.interval(Duration.ofSeconds(2))
-            .flatMap(ignored -> Mono.fromCallable(() ->
-                    agentConversationService.isRunActive(sessionId, agentSessionId, runId)
-                )
+            .flatMap(ignored -> Mono.fromCallable(() -> {
+                    if (runCoordinator.isRemotelyCancelled(agentSessionId)
+                        || runCoordinator.isRemotelyCancelled(sessionId)) {
+                        return false;
+                    }
+                    return agentConversationService.isRunActive(sessionId, agentSessionId, runId);
+                })
                 .subscribeOn(Schedulers.boundedElastic())
                 // 数据库瞬时异常时继续执行，避免监测故障误杀模型任务。
                 .onErrorReturn(true)
@@ -1305,7 +1289,7 @@ public class InterviewAgentService {
         Long assistantMessageId,
         String runId,
         AgentMetrics.RunTracker runTracker,
-        AgentTaskHandle taskHandle
+        AgentRunCoordinator.AgentTaskHandle taskHandle
     ) {
         AtomicReference<String> output = new AtomicReference<>(new String());
         AtomicBoolean waitingForUser = new AtomicBoolean(false);
@@ -1583,7 +1567,7 @@ public class InterviewAgentService {
         List<interview.guide.modules.agent.model.AgentSource> sources,
         boolean ragExpected,
         AgentMetrics.RunTracker runTracker,
-        AgentTaskHandle taskHandle,
+        AgentRunCoordinator.AgentTaskHandle taskHandle,
         String completionFallback
     ) {
         AtomicBoolean modelOutputStarted = new AtomicBoolean();

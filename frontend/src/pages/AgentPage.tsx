@@ -1,31 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { AnimatePresence, motion } from 'framer-motion';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
 import {
   ArrowLeft,
-  Activity,
   Bot,
-  ClipboardCheck,
-  Copy,
-  Check,
-  CheckCircle2,
   ChevronDown,
-  ChevronRight,
-  Circle,
-  Clock3,
+  ClipboardCheck,
   Download,
   FileText,
   Loader2,
   MessageSquare,
-  Pencil,
   Play,
   RotateCcw,
   Send,
   Settings2,
-  Target,
-  Trash2,
   UserRound,
   XCircle,
 } from 'lucide-react';
@@ -36,7 +24,6 @@ import { llmProviderApi } from '../api/llmProvider';
 import { getErrorMessage } from '../api/request';
 import { StreamHttpError } from '../api/stream';
 import { downloadBlob } from '../utils/download';
-import CodeBlock from '../components/CodeBlock';
 import {
   getRetryableRequest,
   mergeTransientAgentMessages,
@@ -45,7 +32,6 @@ import {
   type AgentRunMessageIds,
   type AgentRunRequest,
 } from './agentRun';
-import { normalizeAgentMarkdown } from './agentMarkdown';
 import { isNearChatBottom } from './agentChatScroll';
 import {
   detectAgentActionIntent,
@@ -55,9 +41,7 @@ import {
   isScheduleDetailsMessage,
   type AgentActionIntent,
   type DocumentExportFormat,
-  type QuickInterviewIntent,
 } from './agentIntent';
-import { isExternalMarkdownHref, sanitizeMarkdownHref } from './markdownSecurity';
 import {
   getStoredAgentThreadId,
   getStoredAgentSessionId,
@@ -69,14 +53,46 @@ import {
   rememberInterviewAgentThreadId,
   resolveAgentThreadId,
 } from './agentSession';
-import { isAgentReportExportAction, isAgentResumeEditAction, isAgentResumeImportAction, isAgentScheduleAction } from '../types/agent';
+import {
+  ALL_USAGE_SOURCES,
+  MAX_AGENT_MESSAGE_CHARS,
+  MAX_RECONCILIATION_ATTEMPTS,
+  RECONCILIATION_INTERVAL_MS,
+  appendQuickInterviewMessages,
+  buildAgentHistory,
+  compactMemoryDraft,
+  createInitialSteps,
+  createWelcomeMessage,
+  defaultScheduleTime,
+  formatAgentActionStatus,
+  goalOptions,
+  isAuthenticationError,
+  isExportableDocumentContent,
+  quickInterviewSummary,
+  retryRead,
+  stableActionKey,
+  suggestInterviewTitle,
+  usageSourceKey,
+  usageSourceLabel,
+  waitingRunNotice,
+  type AgentMessage,
+  type AgentStep,
+  type QuickInterviewDraft,
+  type QuickStarterPrompt,
+  type RunStatus,
+  type ScheduleDraftForm,
+} from './agentFormatters';
+import {
+  isAgentReportExportAction,
+  isAgentResumeEditAction,
+  isAgentResumeImportAction,
+} from '../types/agent';
 import type {
   AgentGoal,
   AgentAuditEvent,
   AgentAction,
   AgentConversationResponse,
   AgentConversationSummary,
-  AgentHistoryMessage,
   AgentMemoryItem,
   AgentMemoryResponse,
   AgentTrainingTask,
@@ -93,6 +109,12 @@ import AgentSessionList from '../components/AgentSessionList';
 import AgentNavigation from '../components/AgentNavigation';
 import AgentManagementOverview from '../components/AgentManagementOverview';
 import AgentContextPicker from '../components/AgentContextPicker';
+import AgentMarkdown from '../components/agent/AgentMarkdown';
+import AgentMemoryView from '../components/agent/AgentMemoryView';
+import AgentUsageView from '../components/agent/AgentUsageView';
+import AgentActionsView from '../components/agent/AgentActionsView';
+import AgentQuickStarters from '../components/agent/AgentQuickStarters';
+import AgentRunDiagnosticsBar from '../components/agent/AgentRunDiagnosticsBar';
 import { ROUTES } from '../constants/routes';
 import { createRequestId } from '../utils/requestId';
 import { clearAgentDraft, readAgentDraft, writeAgentDraft } from '../utils/agentDraft';
@@ -103,376 +125,6 @@ import {
   writeQuickInterviewHandoff,
   type QuickInterviewHandoff,
 } from '../utils/agentQuickInterview';
-type RunStatus = 'idle' | 'running' | 'waiting' | 'completed' | 'error' | 'cancelled';
-type StepStatus = 'pending' | 'running' | 'waiting' | 'completed' | 'failed' | 'cancelled';
-
-const AUDIT_RETRY_DELAYS_MS = [500, 1000, 2000];
-const ALL_USAGE_SOURCES = '__all__';
-const UNLINKED_USAGE_SOURCE = '__unlinked__';
-
-function errorMessage(error: unknown) {
-  return getErrorMessage(error);
-}
-
-function isAuthenticationError(error: unknown) {
-  return errorMessage(error) === '请先登录';
-}
-
-function isRetryableReadError(error: unknown) {
-  const message = errorMessage(error);
-  return message.startsWith('网络连接失败') || /HTTP (429|5\d\d)/.test(message);
-}
-
-function retryRead<T>(read: () => Promise<T>, delays = AUDIT_RETRY_DELAYS_MS): Promise<T> {
-  let attempt = 0;
-  const run = (): Promise<T> => read().catch((error: unknown) => {
-    if (!isRetryableReadError(error) || attempt >= delays.length) throw error;
-    const delay = delays[attempt];
-    attempt += 1;
-    return new Promise<void>((resolve) => window.setTimeout(resolve, delay)).then(run);
-  });
-  return run();
-}
-
-function usageSourceKey(interviewSessionId?: string | null, agentSessionId?: string | null) {
-  return interviewSessionId && agentSessionId
-    ? `${interviewSessionId}::${agentSessionId}`
-    : UNLINKED_USAGE_SOURCE;
-}
-
-function usageSourceLabel(
-  interviewSessionId?: string | null,
-  interviewTitle?: string | null,
-  agentSessionId?: string | null,
-  agentSessionTitle?: string | null,
-) {
-  const interview = interviewTitle || interviewSessionId || '未关联面试';
-  const agent = agentSessionTitle || agentSessionId || '未关联会话';
-  return `${interview} · ${agent}`;
-}
-
-interface AgentStep {
-  id: string;
-  title: string;
-  description: string;
-  status: StepStatus;
-}
-
-interface AgentMessage {
-  id: number;
-  role: 'assistant' | 'user';
-  content: string;
-  localOnly?: boolean;
-}
-
-interface ScheduleDraftForm {
-  messageId: number;
-  companyName: string;
-  position: string;
-  interviewTime: string;
-  timeZone?: string;
-  notes: string;
-}
-
-type QuickInterviewDraft = QuickInterviewIntent & {
-  requestId: string;
-  sourceMessage: string;
-};
-
-const MAX_HISTORY_MESSAGES = 32;
-const MAX_AGENT_MESSAGE_CHARS = 4000;
-const MAX_RECONCILIATION_ATTEMPTS = 300;
-const RECONCILIATION_INTERVAL_MS = 3000;
-
-const goalOptions: Array<{ id: AgentGoal; title: string; description: string }> = [
-  { id: 'general', title: '通用对话', description: '直接回答问题，按需使用已添加的资料' },
-  { id: 'review', title: '复盘本场面试', description: '分析表现，提炼优势和改进点' },
-  { id: 'practice', title: '针对性训练', description: '围绕薄弱知识点生成练习题' },
-  { id: 'plan', title: '制定训练计划', description: '拆解目标，安排下一步行动' },
-];
-
-const createWelcomeMessage = (): AgentMessage => ({
-  id: 1,
-  role: 'assistant',
-  content: '你好，我是你的 AI 面试教练。你可以直接提问，也可以在输入区添加简历、面试报告或上传文件作为本轮资料。',
-});
-
-const createInitialSteps = (general = false): AgentStep[] => general ? [
-  { id: 'context', title: '整理当前问题', description: '读取本轮消息和已明确添加的资料', status: 'pending' },
-  { id: 'planning', title: '判断是否需要工具', description: '仅在用户明确需要时查询资料或执行动作', status: 'pending' },
-  { id: 'loop', title: '执行受控 Agent Loop', description: '按有限步骤处理当前请求', status: 'pending' },
-  { id: 'insight', title: '组织回答', description: '围绕当前问题整理可靠信息', status: 'pending' },
-  { id: 'action', title: '直接输出结果', description: '用清晰的 Markdown 回复，不套用面试复盘模板', status: 'pending' },
-] : [
-  { id: 'context', title: '整理面试上下文', description: '读取本场面试的问题、回答和评分', status: 'pending' },
-  { id: 'planning', title: '规划处理路径', description: '确定是否需要 Skill 或知识库资料支持', status: 'pending' },
-  { id: 'loop', title: '执行受控 Agent Loop', description: '按有限步骤调用工具并汇总可验证上下文', status: 'pending' },
-  { id: 'insight', title: '识别表现模式', description: '归纳回答中的优势、风险和知识盲区', status: 'pending' },
-  { id: 'retrieval', title: '检索相关知识', description: '结合 Skill 和知识库补充训练依据', status: 'pending' },
-  { id: 'action', title: '生成下一步建议', description: '给出可执行的训练任务和追问方向', status: 'pending' },
-];
-
-function formatDate(value?: string | null) {
-  if (!value) return '暂无时间';
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return value;
-  return date.toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-}
-
-function formatDurationMillis(value: number) {
-  const totalSeconds = Math.max(0, Math.round(value / 1000));
-  if (totalSeconds < 60) return `${totalSeconds} 秒`;
-  const minutes = Math.floor(totalSeconds / 60);
-  const seconds = totalSeconds % 60;
-  return seconds ? `${minutes} 分 ${seconds} 秒` : `${minutes} 分`;
-}
-
-function promptPrefixLabel(version?: string | null, fingerprint?: string | null) {
-  if (!version && !fingerprint) return null;
-  const shortFingerprint = fingerprint ? `${fingerprint.slice(0, 12)}…` : null;
-  return `${version || '未知版本'}${shortFingerprint ? ` · 指纹 ${shortFingerprint}` : ''}`;
-}
-
-function formatRunStatus(status?: string | null) {
-  const labels: Record<string, string> = {
-    WAITING_USER: '等待确认',
-    COMPLETED: '已完成',
-    FAILED: '失败',
-    CANCELLED: '已取消',
-  };
-  return labels[status || ''] || status || '未知状态';
-}
-
-function waitingRunNotice(runStep?: string | null, notice?: string | null) {
-  if (notice) return notice;
-  if (runStep === 'waiting_input') return 'Agent 需要补充信息，请直接在输入框继续回复；补充后会接着当前任务处理。';
-  return 'Agent 已生成待确认动作，请在动作卡片中确认或取消。';
-}
-
-function runStatusClass(status?: string | null) {
-  if (status === 'FAILED') return 'text-rose-600 dark:text-rose-300';
-  if (status === 'CANCELLED') return 'text-slate-500 dark:text-slate-400';
-  if (status === 'WAITING_USER') return 'text-amber-600 dark:text-amber-300';
-  return 'text-emerald-600 dark:text-emerald-300';
-}
-
-function agentSessionHref(interviewSessionId?: string | null, agentSessionId?: string | null) {
-  if (!interviewSessionId) return null;
-  const params = new URLSearchParams({ sessionId: interviewSessionId });
-  if (agentSessionId) params.set('agentSessionId', agentSessionId);
-  return `${ROUTES.agent}?${params.toString()}`;
-}
-
-function formatAuditAction(action: string) {
-  const labels: Record<string, string> = {
-    RUN_STARTED: '开始运行',
-    RUN_COMPLETED: '运行完成',
-    RUN_FAILED: '运行失败',
-    RUN_CANCELLED: '取消运行',
-    MEMORY_REMEMBERED: '写入记忆',
-    MEMORY_UPDATED: '更新记忆',
-    MEMORY_DELETED: '删除记忆',
-    MEMORY_CLEARED: '清除记忆',
-    ACTION_PROPOSED: '提出动作',
-    ACTION_CONFIRMED: '确认动作',
-    ACTION_RUNNING: '执行动作',
-    ACTION_RETRY: '重试动作',
-    ACTION_SUCCEEDED: '动作完成',
-    ACTION_DRAFT_UPDATED: '修改动作草稿',
-    ACTION_CANCELLED: '取消动作',
-    ACTION_FAILED: '动作失败',
-    TOOL_STARTED: '工具开始',
-    TOOL_CALLED: '工具完成',
-    PROMPT_INJECTION_DETECTED: '请求已净化',
-    CONTEXT_INJECTION_DETECTED: '资料已净化',
-    TOOL_SECURITY_REJECTED: '工具安全拒绝',
-    ACTION_RECOVERED: '恢复中断动作',
-    TRAINING_TASK_CREATED: '创建训练任务',
-    TRAINING_TASK_STATUS_UPDATED: '更新训练任务',
-  };
-  return labels[action] || action;
-}
-
-function formatAuditResult(result?: string | null) {
-  const labels: Record<string, string> = {
-    success: '成功',
-    rejected: '已拒绝',
-    sanitized: '已净化',
-    failure: '失败',
-  };
-  return result ? (labels[result] || result) : '';
-}
-
-function formatAgentActionStatus(status: string) {
-  const labels: Record<string, string> = {
-    PROPOSED: '待确认',
-    CONFIRMED: '已确认',
-    RUNNING: '执行中',
-    SUCCEEDED: '已保存',
-    FAILED: '失败',
-    CANCELLED: '已取消',
-  };
-  return labels[status] || status;
-}
-
-function agentActionResultClass(status: string) {
-  if (status === 'FAILED') return 'text-rose-700 dark:text-rose-300';
-  if (status === 'CANCELLED') return 'text-slate-500 dark:text-slate-400';
-  return 'text-emerald-700 dark:text-emerald-300';
-}
-
-function formatAgentActionEffect(effect?: string | null) {
-  const labels: Record<string, string> = {
-    DRAFT_SAVED: '已保存为独立草稿',
-    DRAFT_WRITE: '已写入编辑草稿',
-    MEMORY_WRITE: '已写入长期记忆',
-    RESOURCE_CREATED: '已创建资源',
-    RESOURCE_UPDATED: '已更新资源',
-    RESOURCE_CANCELLED: '已取消资源',
-    RESOURCE_REUSED: '已复用已有资源',
-    READ_ONLY: '已校验，可读取',
-    NO_EFFECT: '未产生业务副作用',
-  };
-  return effect ? (labels[effect] || effect) : '';
-}
-
-function compactMemoryDraft(content: string) {
-  return content
-    .replace(/```[\s\S]*?```/g, ' ')
-    .replace(/^\s*#+\s*/gm, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 160);
-}
-
-function defaultScheduleTime() {
-  const next = new Date(Date.now() + 24 * 60 * 60 * 1000);
-  next.setMinutes(0, 0, 0);
-  const pad = (value: number) => String(value).padStart(2, '0');
-  return `${next.getFullYear()}-${pad(next.getMonth() + 1)}-${pad(next.getDate())}T${pad(next.getHours())}:${pad(next.getMinutes())}`;
-}
-
-function suggestInterviewTitle(content: string, fallback: string) {
-  const heading = content
-    .split('\n')
-    .map((line) => line.replace(/^\s*#+\s*/, '').replace(/^[-*]\s*/, '').trim())
-    .find((line) => line.length >= 4);
-  const candidate = (heading || fallback).replace(/[*_`]/g, '').replace(/\s+/g, ' ').trim();
-  return candidate.slice(0, 120);
-}
-
-function stableActionKey(kind: string, agentSessionId: string, content: string) {
-  let hash = 2166136261;
-  for (let index = 0; index < content.length; index += 1) {
-    hash ^= content.charCodeAt(index);
-    hash = Math.imul(hash, 16777619);
-  }
-  return `auto:${kind}:${agentSessionId}:${(hash >>> 0).toString(16)}`;
-}
-
-function getScoreTone(score: number | null | undefined) {
-  if (score == null) return 'text-slate-400';
-  if (score >= 80) return 'text-emerald-500';
-  if (score >= 60) return 'text-amber-500';
-  return 'text-rose-500';
-}
-
-function buildAgentHistory(messages: AgentMessage[]): AgentHistoryMessage[] {
-  return messages
-    .filter((message) => !message.localOnly)
-    .filter((message) => message.content.trim().length > 0)
-    .slice(-MAX_HISTORY_MESSAGES)
-    .map(({ role, content }) => ({ role, content }));
-}
-
-function isExportableDocumentContent(content: string) {
-  const normalized = content.replace(/\s+/g, ' ').trim();
-  if (normalized.length < 120) return false;
-  return !/(无法直接生成|不能直接生成|当前不能|暂时不能|请先.*(?:上传|绑定|添加).*(?:简历|资料)|只能输出.*(?:文字|文本)|没有可用.*(?:简历|资料))/i.test(normalized);
-}
-
-function quickInterviewSummary(handoff: QuickInterviewHandoff) {
-  const difficulty = handoff.difficulty === 'junior'
-    ? '初级'
-    : handoff.difficulty === 'senior' ? '高级' : '中级';
-  return `已识别为快速模拟面试：${handoff.skillLabel} · ${difficulty} · ${handoff.questionCount} 道题 · ${handoff.useResume ? '使用当前简历' : '不使用简历'}。请确认后开始。`;
-}
-
-function quickInterviewStartedSummary(handoff: QuickInterviewHandoff) {
-  const difficulty = handoff.difficulty === 'junior'
-    ? '初级'
-    : handoff.difficulty === 'senior' ? '高级' : '中级';
-  return `已创建快速模拟面试：${handoff.skillLabel} · ${difficulty} · ${handoff.questionCount} 道题 · ${handoff.useResume ? '使用当前简历' : '不使用简历'}，已进入面试流程。`;
-}
-
-function appendQuickInterviewMessages(messages: AgentMessage[], handoff: QuickInterviewHandoff | null) {
-  if (!handoff || messages.some((message) => message.localOnly && message.content === handoff.sourceMessage)) {
-    return messages;
-  }
-  const assistantContent = handoff.state === 'started'
-    ? quickInterviewStartedSummary(handoff)
-    : quickInterviewSummary(handoff);
-  const lastId = messages.reduce((max, message) => Math.max(max, message.id), 0);
-  return [
-    ...messages,
-    { id: lastId + 1, role: 'user' as const, content: handoff.sourceMessage, localOnly: true },
-    { id: lastId + 2, role: 'assistant' as const, content: assistantContent, localOnly: true },
-  ];
-}
-
-function AgentMarkdown({ content }: { content: string }) {
-  return (
-    <div className="agent-markdown prose prose-slate dark:prose-invert prose-sm max-w-none break-words [overflow-wrap:anywhere]">
-      <ReactMarkdown
-        skipHtml
-        remarkPlugins={[remarkGfm]}
-        components={{
-          h1: ({ children }) => <h3 className="!mt-0 !mb-3 !text-lg !font-bold !leading-snug text-slate-900 dark:text-white">{children}</h3>,
-          h2: ({ children }) => <h3 className="!mt-4 !mb-2 !text-base !font-bold !leading-snug text-slate-900 dark:text-white">{children}</h3>,
-          h3: ({ children }) => <h4 className="!mt-4 !mb-2 !text-sm !font-bold !leading-snug text-primary-700 dark:text-primary-300">{children}</h4>,
-          p: ({ children }) => <p className="!my-2 leading-7">{children}</p>,
-          ul: ({ children }) => <ul className="!my-2 !pl-5 space-y-1">{children}</ul>,
-          ol: ({ children }) => <ol className="!my-2 !pl-5 space-y-1">{children}</ol>,
-          li: ({ children }) => <li className="leading-7 [&>p]:!my-0">{children}</li>,
-          blockquote: ({ children }) => <blockquote className="!my-3 border-l-4 border-primary-300 dark:border-primary-600 bg-primary-50/70 dark:bg-primary-900/20 px-3 py-2 text-slate-600 dark:text-slate-300">{children}</blockquote>,
-          hr: () => <hr className="!my-4 border-slate-200 dark:border-slate-600" />,
-          a: ({ href, title, children }) => {
-            const safeHref = sanitizeMarkdownHref(href);
-            const external = isExternalMarkdownHref(safeHref);
-            return (
-              <a
-                href={safeHref}
-                title={title}
-                target={external ? '_blank' : undefined}
-                rel={external ? 'noreferrer noopener' : undefined}
-              >
-                {children}
-              </a>
-            );
-          },
-          code: ({ className, children }) => {
-            const match = /language-(\w+)/.exec(className || '');
-            if (!match) {
-              return (
-                <code className="bg-slate-200/80 dark:bg-slate-600 text-primary-600 dark:text-primary-300 px-1.5 py-0.5 rounded-md text-sm font-normal">
-                  {children}
-                </code>
-              );
-            }
-            return (
-              <CodeBlock language={match[1]}>
-                {String(children).replace(/\n$/, '')}
-              </CodeBlock>
-            );
-          },
-          pre: ({ children }) => <>{children}</>,
-        }}
-      >
-        {normalizeAgentMarkdown(content)}
-      </ReactMarkdown>
-    </div>
-  );
-}
 
 export type AgentView = 'workspace' | 'memory' | 'actions' | 'usage';
 
@@ -519,8 +171,8 @@ export default function AgentPage({ view = 'workspace' }: AgentPageProps) {
   const [providerId, setProviderId] = useState('');
   const [providers, setProviders] = useState<ProviderItem[]>([]);
   const [interview, setInterview] = useState<InterviewDetail | null>(null);
-  const [loadingContext, setLoadingContext] = useState(needsInterviewContext && Boolean(sessionId));
-  const [contextError, setContextError] = useState('');
+  const [, setLoadingContext] = useState(needsInterviewContext && Boolean(sessionId));
+  const [, setContextError] = useState('');
   const [runStatus, setRunStatus] = useState<RunStatus>('idle');
   const [runError, setRunError] = useState('');
   const [steps, setSteps] = useState<AgentStep[]>(() => createInitialSteps(isGeneralWorkspace));
@@ -2396,385 +2048,50 @@ export default function AgentPage({ view = 'workspace' }: AgentPageProps) {
         </section>
       ) : null}
       {memoryNotice ? <p className="text-xs text-slate-500 dark:text-slate-400 text-right">{memoryNotice}</p> : null}
-      {view === 'memory' ? <section className="dark-card px-5 py-4" aria-label="Agent 长期记忆">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <div className="flex items-center gap-2">
-              <h2 className="text-sm font-semibold dark-text">长期记忆</h2>
-              <span className="text-[11px] rounded-full bg-slate-100 px-2 py-0.5 text-slate-500 dark:bg-slate-700 dark:text-slate-300">
-                仅保存结构化摘要
-              </span>
-            </div>
-            <p className="text-xs dark-text-muted mt-1">用于跨面试延续训练重点，当前面试报告始终优先。</p>
-          </div>
-          <button
-            onClick={() => void loadLongTermMemory()}
-            disabled={memoryLoading || runStatus === 'running'}
-            className="btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs disabled:opacity-50"
-            aria-label="刷新长期记忆"
-          >
-            <RotateCcw className={`w-3.5 h-3.5 ${memoryLoading ? 'animate-spin' : ''}`} />
-            刷新
-          </button>
-        </div>
-        {memoryLoading ? (
-          <p className="text-xs dark-text-muted mt-3">正在读取记忆...</p>
-        ) : memoryLoadError ? (
-          <div className="mt-4 flex items-start justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 p-4 text-xs text-rose-600 dark:border-rose-900/60 dark:bg-rose-900/20 dark:text-rose-300" role="alert">
-            <div>
-              <p className="font-medium">长期记忆暂时无法读取</p>
-              <p className="mt-1 opacity-80">{memoryLoadError}</p>
-            </div>
-            <button
-              type="button"
-              onClick={() => void loadLongTermMemory()}
-              className="shrink-0 font-medium text-primary-600 hover:underline dark:text-primary-300"
-            >
-              重试
-            </button>
-          </div>
-        ) : memory ? (
-          <div className="space-y-4 mt-4 text-xs">
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-            <div className="rounded-xl bg-slate-50 dark:bg-slate-800/70 p-3">
-              <p className="font-semibold dark-text mb-1">最近方向</p>
-              <p className="dark-text-muted break-words">{memory.lastSkillId || '暂无'}</p>
-            </div>
-            <div className="rounded-xl bg-slate-50 dark:bg-slate-800/70 p-3">
-              <p className="font-semibold dark-text mb-1">反复薄弱点</p>
-              <p className="dark-text-muted line-clamp-3">{memory.weaknesses.join('；') || '暂无'}</p>
-            </div>
-            <div className="rounded-xl bg-slate-50 dark:bg-slate-800/70 p-3">
-              <p className="font-semibold dark-text mb-1">最近训练目标</p>
-              <p className="dark-text-muted line-clamp-3">{memory.recentGoals.join('；') || '暂无'}</p>
-            </div>
-            </div>
-            <div role="region" className="rounded-xl border border-primary-100 bg-primary-50/60 p-4 dark:border-primary-900/60 dark:bg-primary-900/15" aria-label="本场记忆应用预览">
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div>
-                  <p className="text-sm font-semibold text-primary-800 dark:text-primary-200">本场面试会怎么使用记忆</p>
-                  <p className="mt-1 text-xs leading-5 text-primary-700/80 dark:text-primary-300/80">
-                    下一次在当前报告上运行 Agent 时，记忆会作为参考上下文注入；当前面试报告始终优先，不会修改原始报告。
-                  </p>
-                </div>
-                <span className="shrink-0 rounded-full bg-white/80 px-2.5 py-1 text-xs font-medium text-primary-700 dark:bg-slate-800/70 dark:text-primary-300">
-                  {interview ? `当前方向：${interview.skillId || '未指定'}` : '未选择面试'}
-                </span>
-              </div>
-              {interview ? (
-                <div className="mt-3 grid gap-2 text-xs sm:grid-cols-3">
-                  <div className="rounded-lg bg-white/70 p-3 dark:bg-slate-800/60">
-                    <p className="font-semibold text-primary-800 dark:text-primary-200">本场生效</p>
-                    <p className="mt-1 text-primary-700/80 dark:text-primary-300/80">{effectiveMemoryCount} 条记忆会参与参考</p>
-                  </div>
-                  <div className="rounded-lg bg-white/70 p-3 dark:bg-slate-800/60">
-                    <p className="font-semibold text-primary-800 dark:text-primary-200">作用</p>
-                    <p className="mt-1 text-primary-700/80 dark:text-primary-300/80">提醒反复薄弱点和训练目标</p>
-                  </div>
-                  <div className="rounded-lg bg-white/70 p-3 dark:bg-slate-800/60">
-                    <p className="font-semibold text-primary-800 dark:text-primary-200">不会发生</p>
-                    <p className="mt-1 text-primary-700/80 dark:text-primary-300/80">不会覆盖本场报告或简历</p>
-                  </div>
-                </div>
-              ) : (
-                <p className="mt-3 text-xs text-primary-700/80 dark:text-primary-300/80">从对话工作台选择一份面试报告后，这里会显示本场实际生效的记忆。</p>
-              )}
-              {interview && applicableMemoryItems.length > 0 ? (
-                <div className="mt-3 flex flex-wrap gap-2">
-                  {applicableMemoryItems.slice(0, 8).map((item) => (
-                    <span key={item.id} className="rounded-full bg-white/80 px-2.5 py-1 text-[11px] text-primary-700 dark:bg-slate-800/70 dark:text-primary-300">
-                      {item.category === 'goal' ? '目标' : '薄弱点'}：{item.content}
-                    </span>
-                  ))}
-                </div>
-              ) : null}
-              {interview && scopedOutMemoryCount > 0 ? (
-                <p className="mt-3 text-[11px] text-amber-700/80 dark:text-amber-300/80">
-                  另有 {scopedOutMemoryCount} 条记忆的适用方向与本场不一致，本次不会注入。
-                </p>
-              ) : null}
-            </div>
-            {memory.items?.length ? (
-              <div className="rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
-                <div className="px-3 py-2 bg-slate-50 dark:bg-slate-800/70 flex items-center justify-between">
-                  <p className="font-semibold dark-text">可管理的记忆项</p>
-                  <span className="text-[11px] dark-text-muted">可编辑或删除</span>
-                </div>
-                <div className="divide-y divide-slate-200 dark:divide-slate-700">
-                  {memory.items.map((item) => (
-                    <div key={item.id} className="px-3 py-3 flex items-start gap-3">
-                      {editingMemoryId === item.id ? (
-                        <div className="flex-1 space-y-2">
-                          <textarea
-                            value={editingMemoryContent}
-                            onChange={(event) => setEditingMemoryContent(event.target.value)}
-                            maxLength={160}
-                            rows={2}
-                            className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs dark:border-slate-600 dark:bg-slate-900 dark-text outline-none focus:border-primary-500"
-                            aria-label="编辑记忆内容"
-                          />
-                          <input
-                            value={editingMemoryScope}
-                            onChange={(event) => setEditingMemoryScope(event.target.value)}
-                            maxLength={64}
-                            placeholder="适用方向，可选"
-                            className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs dark:border-slate-600 dark:bg-slate-900 dark-text outline-none focus:border-primary-500"
-                            aria-label="编辑记忆适用方向"
-                          />
-                          <div className="flex justify-end gap-2">
-                            <button onClick={cancelEditMemory} className="btn-secondary px-2.5 py-1 rounded-lg text-xs">取消</button>
-                            <button onClick={saveMemoryItem} disabled={!editingMemoryContent.trim()} className="btn-primary px-2.5 py-1 rounded-lg text-xs disabled:opacity-50">保存</button>
-                          </div>
-                        </div>
-                      ) : (
-                        <>
-                          <div className="flex-1 min-w-0">
-                            <div className="flex flex-wrap items-center gap-2 mb-1">
-                              <span className="font-semibold dark-text">{item.category === 'goal' ? '训练目标' : '薄弱点'}</span>
-                              {item.jobScope ? <span className="text-[11px] dark-text-muted">适用：{item.jobScope}</span> : null}
-                            </div>
-                            <p className="dark-text-muted break-words">{item.content}</p>
-                            <p className="text-[11px] text-slate-400 mt-1">
-                              来源：{item.source || 'Agent'}
-                              {item.confidence != null ? ` · 置信度 ${Math.round(item.confidence * 100)}%` : ''}
-                              {item.updatedAt ? ` · 更新于 ${formatDate(item.updatedAt)}` : ''}
-                              {item.expiresAt ? ` · 有效至 ${formatDate(item.expiresAt)}` : ' · 长期有效'}
-                            </p>
-                          </div>
-                          <div className="flex items-center gap-1 shrink-0">
-                            <button onClick={() => startEditMemory(item)} className="p-1.5 rounded-lg text-slate-400 hover:text-primary-500 hover:bg-primary-50 dark:hover:bg-primary-900/20" aria-label={`编辑记忆：${item.content}`}>
-                              <Pencil className="w-3.5 h-3.5" />
-                            </button>
-                            <button onClick={() => deleteMemoryItem(item)} className="p-1.5 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-900/20" aria-label={`删除记忆：${item.content}`}>
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
-                        </>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              </div>
-            ) : null}
-          </div>
-        ) : (
-          <p className="text-xs dark-text-muted mt-3">暂无长期记忆，完成一次 Agent 复盘后会自动积累。</p>
-        )}
-      </section> : null}
+      {view === 'memory' ? (
+        <AgentMemoryView
+          memory={memory}
+          memoryLoading={memoryLoading}
+          memoryLoadError={memoryLoadError}
+          runStatus={runStatus}
+          interview={interview}
+          effectiveMemoryCount={effectiveMemoryCount}
+          applicableMemoryItems={applicableMemoryItems}
+          scopedOutMemoryCount={scopedOutMemoryCount}
+          editingMemoryId={editingMemoryId}
+          editingMemoryContent={editingMemoryContent}
+          editingMemoryScope={editingMemoryScope}
+          onRefresh={() => void loadLongTermMemory()}
+          onChangeEditingContent={setEditingMemoryContent}
+          onChangeEditingScope={setEditingMemoryScope}
+          onStartEdit={startEditMemory}
+          onCancelEdit={cancelEditMemory}
+          onSaveEdit={() => void saveMemoryItem()}
+          onDelete={(item) => void deleteMemoryItem(item)}
+        />
+      ) : null}
 
-      {view === 'usage' ? <section className="dark-card px-5 py-4" aria-label="Agent 累计用量">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <div className="flex items-center gap-2">
-              <h2 className="text-sm font-semibold dark-text">累计用量</h2>
-              <span className="text-[11px] rounded-full bg-slate-100 px-2 py-0.5 text-slate-500 dark:bg-slate-700 dark:text-slate-300">
-                当前账号
-              </span>
-            </div>
-            <p className="text-xs dark-text-muted mt-1">统计已记录的 Agent 运行，覆盖当前账号下的多个面试和对话。</p>
-          </div>
-          <button
-            onClick={() => void loadUsageSummary()}
-            disabled={usageSummaryLoading}
-            className="btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs disabled:opacity-50"
-            aria-label="刷新 Agent 累计用量"
-          >
-            <RotateCcw className={`w-3.5 h-3.5 ${usageSummaryLoading ? 'animate-spin' : ''}`} />
-            刷新
-          </button>
-        </div>
-        <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
-          <label htmlFor="agent-usage-source-filter" className="dark-text-muted">查看来源</label>
-          <select
-            id="agent-usage-source-filter"
-            value={usageSourceFilter}
-            onChange={(event) => setUsageSourceFilter(event.target.value)}
-            className="max-w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-600 dark:bg-slate-900 dark-text"
-            aria-label="筛选 Agent 来源会话"
-          >
-            <option value={ALL_USAGE_SOURCES}>全部面试与 Agent 会话</option>
-            {usageSourceOptions.map(([key, label]) => (
-              <option key={key} value={key}>{label}</option>
-            ))}
-          </select>
-          {usageSourceFilter !== ALL_USAGE_SOURCES ? (
-            <button type="button" onClick={() => setUsageSourceFilter(ALL_USAGE_SOURCES)} className="text-primary-600 hover:underline dark:text-primary-300">
-              清除筛选
-            </button>
-          ) : null}
-        </div>
-        {usageSummaryNotice ? (
-          <p className="text-xs text-rose-500 dark:text-rose-300 mt-3">{usageSummaryNotice}</p>
-        ) : usageSummaryLoading && !usageSummary ? (
-          <p className="text-xs dark-text-muted mt-3">正在读取累计用量...</p>
-        ) : usageSummary ? (
-          <>
-            <div className="mt-4 grid grid-cols-2 gap-3 text-xs sm:grid-cols-4">
-              <div className="rounded-xl bg-slate-50 dark:bg-slate-800/70 p-3">
-                <span className="dark-text-muted">运行次数</span>
-                <p className="mt-1 text-lg font-semibold dark-text">{usageSummary.runCount.toLocaleString()}</p>
-                <p className="text-[11px] dark-text-muted mt-1">完成 {usageSummary.completedRunCount} 次</p>
-              </div>
-              <div className="rounded-xl bg-slate-50 dark:bg-slate-800/70 p-3">
-                <span className="dark-text-muted">累计 Token</span>
-                <p className="mt-1 text-lg font-semibold dark-text">{usageSummary.totalTokens.toLocaleString()}</p>
-                <p className="text-[11px] dark-text-muted mt-1">实际输入 {usageSummary.promptTokens.toLocaleString()} · 估算输入 {usageSummary.estimatedPromptTokens.toLocaleString()} · 输出 {usageSummary.completionTokens.toLocaleString()}</p>
-              </div>
-              <div className="rounded-xl bg-slate-50 dark:bg-slate-800/70 p-3">
-                <span className="dark-text-muted">模型调用</span>
-                <p className="mt-1 text-lg font-semibold dark-text">{usageSummary.modelCalls.toLocaleString()} 次</p>
-                <p className="text-[11px] dark-text-muted mt-1">包含重试与降级调用</p>
-              </div>
-              <div className="rounded-xl bg-slate-50 dark:bg-slate-800/70 p-3">
-                <span className="dark-text-muted">累计耗时</span>
-                <p className="mt-1 text-lg font-semibold dark-text">{formatDurationMillis(usageSummary.durationMillis)}</p>
-                <p className="text-[11px] dark-text-muted mt-1">失败 {usageSummary.failedRunCount} · 取消 {usageSummary.cancelledRunCount}</p>
-              </div>
-            </div>
-            <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] dark-text-muted">
-              <span>累计费用：</span>
-              {usageSummary.costs.length === 0 ? (
-                <span>未配置单价</span>
-              ) : usageSummary.costs.map((cost) => (
-                <span key={`${cost.provider || 'unknown'}-${cost.currency || 'unknown'}`}>
-                  {[cost.provider, cost.currency].filter(Boolean).join(' · ') || '未知价格组'} {cost.amount}
-                </span>
-              ))}
-            </div>
-          </>
-        ) : null}
-      </section> : null}
-
-      {view === 'usage' ? <section className="dark-card px-5 py-4" aria-label="Agent 运行明细">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <div className="flex items-center gap-2">
-              <h2 className="text-sm font-semibold dark-text">按运行明细</h2>
-              <span className="text-[11px] rounded-full bg-primary-50 px-2 py-0.5 text-primary-600 dark:bg-primary-900/30 dark:text-primary-300">
-                可定位到面试和 Agent 会话
-              </span>
-            </div>
-            <p className="text-xs dark-text-muted mt-1">每一行对应一次 Agent 执行，不把重试和其他面试的消耗混在一起。</p>
-          </div>
-          <button
-            onClick={() => void loadUsageRuns()}
-            disabled={usageRunsLoading}
-            className="btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs disabled:opacity-50"
-            aria-label="刷新 Agent 运行明细"
-          >
-            <RotateCcw className={`w-3.5 h-3.5 ${usageRunsLoading ? 'animate-spin' : ''}`} />
-            刷新
-          </button>
-        </div>
-        {usageRunsNotice ? (
-          <p className="text-xs text-rose-500 dark:text-rose-300 mt-3">{usageRunsNotice}</p>
-        ) : usageRunsLoading ? (
-          <p className="text-xs dark-text-muted mt-3">正在读取运行明细...</p>
-        ) : usageRuns.length === 0 ? (
-          <p className="text-xs dark-text-muted mt-3">还没有可展示的 Agent 运行。完成一次复盘后，这里会显示它具体属于哪场面试。</p>
-        ) : filteredUsageRuns.length === 0 ? (
-          <p className="text-xs dark-text-muted mt-3">当前来源下暂无运行明细，请切换其他面试或 Agent 会话。</p>
-        ) : (
-          <div className="mt-3 space-y-2">
-            <p className="text-[11px] dark-text-muted">显示 {filteredUsageRuns.length} / {usageRuns.length} 条运行记录</p>
-            {filteredUsageRuns.map((run) => {
-              const href = agentSessionHref(run.interviewSessionId, run.agentSessionId);
-              return (
-                <div key={run.runId} className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-700 dark:bg-slate-800/60">
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        {href ? (
-                          <Link to={href} className="truncate text-sm font-semibold text-primary-700 hover:underline dark:text-primary-300">
-                            {run.interviewTitle || run.interviewSessionId}
-                          </Link>
-                        ) : <span className="text-sm font-semibold dark-text">{run.interviewTitle || '未关联面试'}</span>}
-                        <span className={`text-xs font-medium ${runStatusClass(run.runStatus)}`}>{formatRunStatus(run.runStatus)}</span>
-                      </div>
-                      <p className="mt-1 text-xs dark-text-muted">
-                        Agent 会话：{run.agentSessionTitle || run.agentSessionId || '未命名会话'}
-                        {run.skillId ? ` · 方向：${run.skillId}` : ''}
-                      </p>
-                    </div>
-                    <span className="shrink-0 text-[11px] text-slate-400">{formatDate(run.runFinishedAt || run.createdAt)}</span>
-                  </div>
-                  <div className="mt-3 grid grid-cols-2 gap-2 text-xs sm:grid-cols-5">
-                    <div><span className="dark-text-muted">Token</span><p className="mt-1 font-semibold dark-text">{run.totalTokens.toLocaleString()}</p><p className="text-[11px] dark-text-muted">实际入 {run.promptTokens.toLocaleString()} · 估算入 {run.estimatedPromptTokens.toLocaleString()} · 出 {run.completionTokens.toLocaleString()}</p></div>
-                    <div><span className="dark-text-muted">模型调用</span><p className="mt-1 font-semibold dark-text">{run.modelCalls} 次</p></div>
-                    <div><span className="dark-text-muted">耗时</span><p className="mt-1 font-semibold dark-text">{formatDurationMillis(run.durationMillis)}</p></div>
-                    <div><span className="dark-text-muted">模型</span><p className="mt-1 truncate font-semibold dark-text" title={run.model || undefined}>{run.model || run.provider || '默认模型'}</p></div>
-                    <div><span className="dark-text-muted">费用</span><p className="mt-1 font-semibold dark-text">{run.cost == null ? '未计价' : `${run.currency || ''} ${run.cost}`.trim()}</p></div>
-                  </div>
-                  {promptPrefixLabel(run.promptVersion, run.promptFingerprint) ? (
-                    <p className="mt-2 text-[11px] dark-text-muted" title="仅展示安全策略版本和截短指纹，不展示系统提示内容">
-                      Prompt 安全策略：{promptPrefixLabel(run.promptVersion, run.promptFingerprint)}
-                    </p>
-                  ) : null}
-                  {href ? <Link to={href} className="mt-3 inline-flex text-xs font-medium text-primary-600 hover:underline dark:text-primary-300">打开这场 Agent 对话</Link> : null}
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </section> : null}
-
-      {view === 'usage' ? <section className="dark-card px-5 py-4" aria-label="Agent 最近活动">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
-            <Activity className="w-4 h-4 text-primary-500" />
-            <h2 className="text-sm font-semibold dark-text">活动轨迹</h2>
-            <span className="text-[11px] rounded-full bg-slate-100 px-2 py-0.5 text-slate-500 dark:bg-slate-700 dark:text-slate-300">
-              可定位来源
-            </span>
-          </div>
-          <button
-            onClick={() => void loadAuditEvents()}
-            disabled={auditLoading}
-            className="btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs disabled:opacity-50"
-            aria-label="刷新 Agent 活动记录"
-          >
-            <RotateCcw className={`w-3.5 h-3.5 ${auditLoading ? 'animate-spin' : ''}`} />
-            刷新
-          </button>
-        </div>
-        {auditNotice ? (
-          <p className="text-xs text-rose-500 dark:text-rose-300 mt-3">{auditNotice}</p>
-        ) : auditLoading ? (
-          <p className="text-xs dark-text-muted mt-3">正在读取活动记录...</p>
-        ) : auditEvents.length === 0 ? (
-          <p className="text-xs dark-text-muted mt-3">暂无活动记录。</p>
-        ) : filteredAuditEvents.length === 0 ? (
-          <p className="text-xs dark-text-muted mt-3">当前来源下暂无活动记录。</p>
-        ) : (
-          <div className="mt-3 divide-y divide-slate-200 dark:divide-slate-700">
-            <p className="px-0 py-2 text-[11px] dark-text-muted">显示最近 {Math.min(filteredAuditEvents.length, 12)} / {auditEvents.length} 条活动</p>
-            {filteredAuditEvents.slice(0, 12).map((event, index) => {
-              const href = agentSessionHref(event.interviewSessionId, event.agentSessionId);
-              return (
-                <div key={`${event.createdAt}-${event.action}-${index}`} className="flex flex-wrap items-center justify-between gap-3 py-3 text-xs">
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="h-1.5 w-1.5 rounded-full bg-primary-400 shrink-0" />
-                      <span className="font-medium dark-text">{formatAuditAction(event.action)}</span>
-                      <span className="dark-text-muted">{event.resourceType}</span>
-                      {event.runId ? <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500 dark:bg-slate-700 dark:text-slate-300">Run {event.runId.slice(0, 8)}</span> : null}
-                      {event.result ? <span className={event.result === 'success' || event.result === 'sanitized' ? 'text-emerald-600 dark:text-emerald-300' : 'text-rose-600 dark:text-rose-300'}>{formatAuditResult(event.result)}</span> : null}
-                    </div>
-                    <p className="mt-1 truncate dark-text-muted">
-                      面试：{event.interviewTitle || event.interviewSessionId || '未关联面试'}
-                      {' · '}Agent 会话：{event.agentSessionTitle || event.agentSessionId || '未关联会话'}
-                    </p>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-3">
-                    <span className="text-[11px] text-slate-400">{formatDate(event.createdAt)}</span>
-                    {href ? <Link to={href} className="font-medium text-primary-600 hover:underline dark:text-primary-300">打开</Link> : null}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </section> : null}
+      {view === 'usage' ? (
+        <AgentUsageView
+          usageSourceFilter={usageSourceFilter}
+          usageSourceOptions={usageSourceOptions}
+          onChangeUsageSourceFilter={setUsageSourceFilter}
+          usageSummary={usageSummary}
+          usageSummaryLoading={usageSummaryLoading}
+          usageSummaryNotice={usageSummaryNotice}
+          onRefreshUsageSummary={() => void loadUsageSummary()}
+          usageRuns={usageRuns}
+          filteredUsageRuns={filteredUsageRuns}
+          usageRunsLoading={usageRunsLoading}
+          usageRunsNotice={usageRunsNotice}
+          onRefreshUsageRuns={() => void loadUsageRuns()}
+          auditEvents={auditEvents}
+          filteredAuditEvents={filteredAuditEvents}
+          auditLoading={auditLoading}
+          auditNotice={auditNotice}
+          onRefreshAuditEvents={() => void loadAuditEvents()}
+        />
+      ) : null}
 
       {view === 'workspace' || view === 'actions' ? <div className={`grid grid-cols-1 ${isWorkspaceView ? 'xl:grid-cols-[260px_minmax(0,1fr)]' : ''} gap-6 items-start`}>
         {isWorkspaceView ? <AgentSessionList
@@ -2792,252 +2109,6 @@ export default function AgentPage({ view = 'workspace' }: AgentPageProps) {
         /> : null}
 
         <div className="grid grid-cols-1 gap-6 items-start min-w-0">
-        {false && isWorkspaceView && interview ? <div className="space-y-6 min-w-0">
-          <section className="dark-card p-6">
-            <div className="flex items-start justify-between gap-4 mb-5">
-              <div>
-                <p className="text-xs font-semibold text-primary-500 uppercase tracking-wider mb-1">Step 01</p>
-                <h2 className="text-lg font-semibold dark-text">你想先解决什么？</h2>
-                <p className="text-sm dark-text-muted mt-1">选择目标，Agent 会据此组织后续工作流。</p>
-              </div>
-              <Target className="w-5 h-5 text-primary-500" />
-            </div>
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-              {goalOptions.map((option) => {
-                const active = option.id === goal;
-                return (
-                  <button
-                    key={option.id}
-                    onClick={() => setGoal(option.id)}
-                    className={`text-left p-4 rounded-xl border transition-all ${active
-                      ? 'border-primary-400 bg-primary-50 dark:border-primary-500 dark:bg-primary-900/25 shadow-sm'
-                      : 'border-slate-200 dark:border-slate-700 hover:border-primary-200 dark:hover:border-primary-700 hover:bg-slate-50 dark:hover:bg-slate-800/70'
-                      }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className={`text-sm font-semibold ${active ? 'text-primary-600 dark:text-primary-300' : 'dark-text'}`}>
-                        {option.title}
-                      </span>
-                      {active && <Check className="w-4 h-4 text-primary-500" />}
-                    </div>
-                    <p className="text-xs dark-text-muted mt-2 leading-relaxed">{option.description}</p>
-                  </button>
-                );
-              })}
-            </div>
-          </section>
-
-          <section className="dark-card p-6">
-            <div className="flex items-start justify-between gap-4 mb-5">
-              <div>
-                <p className="text-xs font-semibold text-primary-500 uppercase tracking-wider mb-1">Context</p>
-                <h2 className="text-lg font-semibold dark-text">面试上下文</h2>
-                <p className="text-sm dark-text-muted mt-1">Agent 只读取已有数据，不会改变当前面试记录。</p>
-              </div>
-              <FileText className="w-5 h-5 text-primary-500" />
-            </div>
-
-            {loadingContext ? (
-              <div className="flex items-center gap-2 text-sm dark-text-muted py-4">
-                <Loader2 className="w-4 h-4 animate-spin text-primary-500" />
-                正在读取面试报告...
-              </div>
-            ) : contextError ? (
-              <div className="flex items-start gap-3 p-4 rounded-xl bg-rose-50 dark:bg-rose-900/20 text-rose-600 dark:text-rose-300 text-sm">
-                <XCircle className="w-5 h-5 shrink-0" />
-                <div>
-                  <p className="font-medium">面试上下文加载失败</p>
-                  <p className="mt-1 opacity-80">{contextError}</p>
-                </div>
-              </div>
-            ) : interview ? (
-              <div className="space-y-4">
-                <div className="flex flex-wrap items-center gap-3">
-                  <div className="flex-1 min-w-[180px] p-4 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-100 dark:border-slate-700">
-                    <p className="text-xs dark-text-muted">当前面试</p>
-                    <p className="text-sm font-semibold dark-text mt-1 truncate">#{interview?.sessionId.slice(-8)}</p>
-                    <p className="text-xs dark-text-muted mt-1">{formatDate(interview?.createdAt ?? '')}</p>
-                  </div>
-                  <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-100 dark:border-slate-700 min-w-[120px]">
-                    <p className="text-xs dark-text-muted">综合评分</p>
-                    <p className={`text-2xl font-bold mt-1 ${getScoreTone(interview?.overallScore ?? null)}`}>
-                      {interview?.overallScore ?? '--'}
-                    </p>
-                  </div>
-                  <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-100 dark:border-slate-700 min-w-[120px]">
-                    <p className="text-xs dark-text-muted">回答数量</p>
-                    <p className="text-2xl font-bold text-slate-700 dark:text-slate-200 mt-1">{interview?.answers.length ?? 0}</p>
-                  </div>
-                </div>
-                <div className="flex flex-wrap gap-2 text-xs">
-                  <span className="px-2.5 py-1 rounded-full bg-primary-50 dark:bg-primary-900/30 text-primary-600 dark:text-primary-300">已接入面试报告</span>
-                  <span className="px-2.5 py-1 rounded-full bg-slate-100 dark:bg-slate-700 text-slate-500 dark:text-slate-300">只读上下文</span>
-                </div>
-              </div>
-            ) : (
-              <div className="flex items-center justify-between gap-4 p-4 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-dashed border-slate-200 dark:border-slate-700">
-                <div>
-                  <p className="text-sm font-medium dark-text">还没有选定面试报告</p>
-                  <p className="text-xs dark-text-muted mt-1">从面试详情页点击“AI 复盘”，即可自动带入上下文。</p>
-                </div>
-                <ChevronRight className="w-5 h-5 text-slate-400 shrink-0" />
-              </div>
-            )}
-          </section>
-
-          <details className="dark-card p-6 group">
-            <summary className="flex cursor-pointer list-none items-start justify-between gap-4">
-              <div>
-                <p className="text-xs font-semibold text-primary-500 uppercase tracking-wider mb-1">Details</p>
-                <h2 className="text-lg font-semibold dark-text">执行详情</h2>
-                <p className="text-sm dark-text-muted mt-1">仅在需要排查任务状态时查看，不影响正常对话。</p>
-              </div>
-              <ChevronDown className="w-5 h-5 text-primary-500 transition-transform group-open:rotate-180" />
-            </summary>
-            <div className="mt-5">
-            <div className="space-y-3">
-              {steps.map((step, index) => (
-                <div key={step.id} className="flex gap-3">
-                  <div className="flex flex-col items-center">
-                    <div className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 ${step.status === 'completed'
-                      ? 'bg-emerald-100 dark:bg-emerald-900/30 text-emerald-600 dark:text-emerald-300'
-                      : step.status === 'running'
-                        ? 'bg-primary-100 dark:bg-primary-900/40 text-primary-600 dark:text-primary-300'
-                        : step.status === 'waiting'
-                          ? 'bg-amber-100 dark:bg-amber-900/30 text-amber-600 dark:text-amber-300'
-                          : step.status === 'failed'
-                            ? 'bg-rose-100 dark:bg-rose-900/30 text-rose-600 dark:text-rose-300'
-                            : step.status === 'cancelled'
-                              ? 'bg-slate-200 dark:bg-slate-600 text-slate-500 dark:text-slate-300'
-                              : 'bg-slate-100 dark:bg-slate-700 text-slate-400'
-                      }`}>
-                      {step.status === 'completed'
-                        ? <CheckCircle2 className="w-4 h-4" />
-                        : step.status === 'running'
-                          ? <Loader2 className="w-4 h-4 animate-spin" />
-                          : step.status === 'waiting'
-                            ? <Clock3 className="w-4 h-4" />
-                            : step.status === 'failed'
-                              ? <XCircle className="w-4 h-4" />
-                              : step.status === 'cancelled'
-                                ? <XCircle className="w-4 h-4" />
-                                : <Circle className="w-4 h-4" />}
-                    </div>
-                    {index < steps.length - 1 && <div className="w-px flex-1 bg-slate-200 dark:bg-slate-700 my-1" />}
-                  </div>
-                  <div className="pb-4 pt-1">
-                    <p className={`text-sm font-medium ${step.status === 'pending' ? 'text-slate-400 dark:text-slate-500' : 'dark-text'}`}>{step.title}</p>
-                    <p className="text-xs dark-text-muted mt-1">{step.description}</p>
-                  </div>
-                </div>
-              ))}
-            </div>
-            {loopPlan && (
-              <div className="mt-4 rounded-xl border border-primary-100 bg-primary-50/70 px-4 py-3 dark:border-primary-900/50 dark:bg-primary-900/20">
-                <p className="text-xs font-semibold text-primary-600 dark:text-primary-300">本次执行计划</p>
-                <p className="mt-2 whitespace-pre-line text-xs leading-6 text-slate-600 dark:text-slate-300">{loopPlan}</p>
-              </div>
-            )}
-            {loopTrace.length > 0 && (
-              <div role="region" className="mt-4 rounded-xl border border-slate-200 bg-white/70 px-4 py-3 dark:border-slate-700 dark:bg-slate-900/30" aria-label="Agent Loop 轨迹">
-                <div className="flex items-center justify-between gap-2">
-                  <p className="text-xs font-semibold dark-text">Loop 轨迹</p>
-                  <span className="text-[11px] dark-text-muted">已记录 {loopTrace.length} 步</span>
-                </div>
-                <div className="mt-3 space-y-2">
-                  {loopTrace.map((item) => (
-                    <div key={item.iteration} className="rounded-lg bg-slate-50 px-3 py-2 dark:bg-slate-800/70">
-                      <div className="flex flex-wrap items-center gap-2 text-xs">
-                        <span className="font-semibold dark-text">第 {item.iteration} 步</span>
-                        <span className={item.status === 'completed'
-                          ? 'text-emerald-600 dark:text-emerald-300'
-                          : item.status === 'running'
-                            ? 'text-primary-600 dark:text-primary-300'
-                            : 'text-rose-600 dark:text-rose-300'}>
-                          {item.status === 'completed' ? '已完成' : item.status === 'running' ? '执行中' : '异常'}
-                        </span>
-                        {item.attempts > 0 ? <span className="dark-text-muted">尝试 {item.attempts} 次</span> : null}
-                        {item.durationMillis > 0 ? <span className="dark-text-muted">耗时 {formatDurationMillis(item.durationMillis)}</span> : null}
-                      </div>
-                      {item.action ? <p className="mt-1 text-xs dark-text-muted break-words">动作：{item.action}</p> : null}
-                      {item.observation ? <p className="mt-1 text-xs leading-5 dark-text-muted break-words">观察：{item.observation}</p> : null}
-                      {item.failureReason ? <p className="mt-1 text-xs text-rose-600 dark:text-rose-300 break-words">原因：{item.failureReason}</p> : null}
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-            <div className="flex flex-wrap items-center gap-3 pt-2">
-              <button
-                onClick={startRun}
-                disabled={(!isGeneralWorkspace && (!sessionId || !interview)) || runStatus === 'running'}
-                className="btn-primary inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-sm disabled:opacity-60 disabled:cursor-not-allowed"
-              >
-                {runStatus === 'running' ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />}
-                {runStatus === 'running' ? 'Agent 执行中' : runStatus === 'completed' ? '再次运行' : runStatus === 'error' ? '重试执行' : '开始执行'}
-              </button>
-              {runStatus === 'running' && (
-                <button
-                  onClick={cancelRun}
-                  className="btn-secondary inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm text-rose-600 dark:text-rose-300"
-                >
-                  <XCircle className="w-4 h-4" />
-                  取消执行
-                </button>
-              )}
-              {(runStatus === 'completed' || runStatus === 'error' || runStatus === 'waiting') && (
-              <button onClick={() => { setRunStatus('idle'); setRunError(''); setRunNotice(''); setSources([]); setRunUsage(null); setSteps(createInitialSteps(isGeneralWorkspace)); }} className="btn-secondary inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm">
-                  <RotateCcw className="w-4 h-4" />
-                  清空流程
-                </button>
-              )}
-              <span className="text-xs dark-text-muted inline-flex items-center gap-1.5">
-                <Clock3 className="w-3.5 h-3.5" />
-                通常 1–3 分钟完成，模型繁忙时会自动重试
-              </span>
-            </div>
-            {runNotice && <p className="text-sm text-amber-600 dark:text-amber-300 mt-3">{runNotice}</p>}
-            {runError && <p className="text-sm text-rose-500 dark:text-rose-300 mt-3">{runError}</p>}
-            {runUsage && (
-              <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50/80 px-4 py-3 dark:border-slate-700 dark:bg-slate-800/60" aria-label="本次 Agent 用量">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <p className="text-xs font-semibold dark-text">本次运行用量</p>
-                  <p className="text-[11px] dark-text-muted">
-                    {[runUsage?.provider, runUsage?.model].filter(Boolean).join(' · ') || '模型信息暂不可用'}
-                  </p>
-                </div>
-                <div className="mt-3 grid grid-cols-2 gap-2 text-xs sm:grid-cols-4">
-                  <div><span className="dark-text-muted">输入 Token</span><p className="font-semibold dark-text">{runUsage?.promptTokens.toLocaleString()}</p><p className="text-[11px] dark-text-muted">估算 {runUsage?.estimatedPromptTokens.toLocaleString()}</p></div>
-                  <div><span className="dark-text-muted">输出 Token</span><p className="font-semibold dark-text">{runUsage?.completionTokens.toLocaleString()}</p></div>
-                  <div><span className="dark-text-muted">模型调用</span><p className="font-semibold dark-text">{runUsage?.modelCalls} 次</p></div>
-                  <div><span className="dark-text-muted">模型耗时</span><p className="font-semibold dark-text">{(runUsage?.durationMillis ?? 0) > 0 ? ((runUsage?.durationMillis ?? 0) / 1000).toFixed(1) : '--'} 秒</p></div>
-                </div>
-                <p className="mt-2 text-[11px] dark-text-muted">
-                  总 Token：{runUsage?.totalTokens.toLocaleString()} · 费用：{runUsage?.cost == null ? '未配置单价' : `${runUsage?.cost} ${runUsage?.currency || ''}`.trim()}
-                </p>
-                {promptPrefixLabel(runUsage?.promptVersion, runUsage?.promptFingerprint) ? (
-                  <p className="mt-1 text-[11px] dark-text-muted" title="仅展示安全策略版本和截短指纹，不展示系统提示内容">
-                    Prompt 安全策略：{promptPrefixLabel(runUsage?.promptVersion, runUsage?.promptFingerprint)}
-                  </p>
-                ) : null}
-              </div>
-            )}
-            {sources.length > 0 && (
-              <div className="mt-4 pt-4 border-t border-slate-100 dark:border-slate-700">
-                <p className="text-xs font-semibold dark-text-muted mb-2">本次参考来源</p>
-                <div className="flex flex-wrap gap-2">
-                  {sources.map((source) => (
-                    <span key={`${source.kind}-${source.reference}`} className="text-xs px-2.5 py-1 rounded-full bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300">
-                      {source.reference} · {source.title}
-                    </span>
-                  ))}
-                </div>
-              </div>
-            )}
-            </div>
-          </details>
-        </div> : null}
-
         <section className="dark-card overflow-hidden xl:sticky xl:top-10 min-w-0">
           {isWorkspaceView ? <>
           <div className="px-6 py-5 border-b border-slate-100 dark:border-slate-700 flex items-center justify-between gap-3">
@@ -3124,6 +2195,21 @@ export default function AgentPage({ view = 'workspace' }: AgentPageProps) {
                 </motion.div>
               ))}
             </AnimatePresence>
+            {messages.length <= 1 && runStatus === 'idle' ? (
+              <AgentQuickStarters
+                generalMode={isGeneralWorkspace}
+                disabled={!isGeneralWorkspace && (!sessionId || !interview)}
+                onSelect={(starter: QuickStarterPrompt) => {
+                  if (starter.goal) {
+                    setGoal(starter.goal);
+                  }
+                  setInput(starter.prompt);
+                  inputRef.current = starter.prompt;
+                  draftInputsRef.current[draftKeyRef.current] = starter.prompt;
+                  writeAgentDraft(draftKeyRef.current, starter.prompt);
+                }}
+              />
+            ) : null}
           </div>
           </> : (
             <div className="border-b border-slate-100 px-6 py-5 dark:border-slate-700">
@@ -3141,6 +2227,15 @@ export default function AgentPage({ view = 'workspace' }: AgentPageProps) {
 
           <div className="px-6 pb-6">
             {isWorkspaceView ? <>
+            <AgentRunDiagnosticsBar
+              runStatus={runStatus}
+              steps={steps}
+              loopPlan={loopPlan}
+              loopTrace={loopTrace}
+              sources={sources}
+              runUsage={runUsage}
+              onCancel={cancelRun}
+            />
             {(runNotice || runError) ? (
               <div className={`mb-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3 py-2.5 text-xs ${runError
                 ? 'border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-900/60 dark:bg-rose-900/20 dark:text-rose-300'
@@ -3273,329 +2368,39 @@ export default function AgentPage({ view = 'workspace' }: AgentPageProps) {
               Enter 发送，Shift + Enter 换行 · 单条最多 {MAX_AGENT_MESSAGE_CHARS} 字符 · 已输入 {input.length}/{MAX_AGENT_MESSAGE_CHARS}
             </p>
             </> : null}
-            {showActionManagement ? <>
-            <div className="mt-4 rounded-xl border border-primary-100 bg-primary-50/60 p-3 dark:border-primary-900/60 dark:bg-primary-900/15" aria-label="Agent 动作草稿">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <p className="text-xs font-semibold text-primary-800 dark:text-primary-200">可执行动作草稿</p>
-                  <p className="mt-1 text-[11px] text-primary-700/80 dark:text-primary-300/80">先预览，确认后才保存；不会覆盖原始面试报告或简历。</p>
-                </div>
-                {actionsLoading ? <Loader2 className="h-4 w-4 animate-spin text-primary-500" /> : null}
-              </div>
-              {actionNotice ? <p className="mt-2 text-xs text-primary-700 dark:text-primary-300">{actionNotice}</p> : null}
-              {scheduleDraftForm ? (
-                <div className="mt-3 rounded-xl border border-primary-200 bg-primary-50/70 p-3 dark:border-primary-800 dark:bg-primary-900/20" aria-label="面试日程草稿表单">
-                  <div className="flex items-center justify-between gap-2">
-                    <div>
-                      <p className="text-xs font-semibold text-primary-800 dark:text-primary-200">安排面试日程</p>
-                      <p className="mt-1 text-[11px] text-primary-700/80 dark:text-primary-300/80">先填写并生成预览，确认后才会写入面试日程。</p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setScheduleDraftForm(null)}
-                      className="rounded-lg p-1 text-slate-400 hover:bg-white/70 hover:text-slate-600 dark:hover:bg-slate-800 dark:hover:text-slate-200"
-                      aria-label="关闭面试日程表单"
-                    >
-                      <XCircle className="h-4 w-4" />
-                    </button>
-                  </div>
-                  <div className="mt-3 grid gap-2 sm:grid-cols-2">
-                    <label className="text-[11px] text-slate-500 dark:text-slate-300">
-                      公司或面试主题
-                      <input
-                        value={scheduleDraftForm.companyName}
-                        onChange={(event) => setScheduleDraftForm((current) => current ? { ...current, companyName: event.target.value } : current)}
-                        maxLength={255}
-                        className="dark-input mt-1 w-full rounded-lg px-3 py-2 text-xs outline-none"
-                      />
-                    </label>
-                    <label className="text-[11px] text-slate-500 dark:text-slate-300">
-                      面试岗位
-                      <input
-                        value={scheduleDraftForm.position}
-                        onChange={(event) => setScheduleDraftForm((current) => current ? { ...current, position: event.target.value } : current)}
-                        maxLength={255}
-                        className="dark-input mt-1 w-full rounded-lg px-3 py-2 text-xs outline-none"
-                      />
-                    </label>
-                    <label className="text-[11px] text-slate-500 dark:text-slate-300">
-                      面试时间
-                      <input
-                        type="datetime-local"
-                        value={scheduleDraftForm.interviewTime}
-                        onChange={(event) => setScheduleDraftForm((current) => current ? { ...current, interviewTime: event.target.value } : current)}
-                        className="dark-input mt-1 w-full rounded-lg px-3 py-2 text-xs outline-none"
-                      />
-                      <span className="mt-1 block text-[10px] text-slate-400 dark:text-slate-500">
-                        时区：{scheduleDraftForm.timeZone === 'Asia/Shanghai' ? '北京时间（Asia/Shanghai）' : scheduleDraftForm.timeZone || '北京时间（Asia/Shanghai）'}
-                      </span>
-                    </label>
-                    <label className="text-[11px] text-slate-500 dark:text-slate-300">
-                      备注
-                      <textarea
-                        value={scheduleDraftForm.notes}
-                        onChange={(event) => setScheduleDraftForm((current) => current ? { ...current, notes: event.target.value } : current)}
-                        maxLength={2000}
-                        rows={2}
-                        className="dark-input mt-1 w-full resize-y rounded-lg px-3 py-2 text-xs leading-5 outline-none"
-                      />
-                    </label>
-                  </div>
-                  <div className="mt-3 flex justify-end gap-2">
-                    <button type="button" onClick={() => setScheduleDraftForm(null)} className="btn-secondary rounded-lg px-2.5 py-1.5 text-xs">
-                      取消
-                    </button>
-                    <button
-                      type="button"
-                      onClick={saveScheduleAction}
-                      className="btn-primary inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs"
-                    >
-                      <Clock3 className="h-3.5 w-3.5" />
-                      生成待确认日程
-                    </button>
-                  </div>
-                </div>
-              ) : null}
-              {!actionsLoading && actions.length === 0 ? (
-                <p className="mt-3 text-xs text-slate-500 dark:text-slate-400">暂无动作草稿。可从 Agent 回答生成训练计划、长期记忆、面试名称或面试日程。</p>
-              ) : null}
-              {actions.length > 0 ? (
-                <div className="mt-3 space-y-3">
-                  {actions.slice(0, 5).map((action) => (
-                    <div key={action.actionId} className="rounded-xl border border-white/80 bg-white/80 p-3 dark:border-slate-700 dark:bg-slate-800/80">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <ClipboardCheck className="h-4 w-4 text-primary-500" />
-                          <span className="text-xs font-semibold dark-text">{action.title}</span>
-                          <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] text-slate-500 dark:bg-slate-700 dark:text-slate-300">
-                            {formatAgentActionStatus(action.status)}
-                          </span>
-                        </div>
-                        <span className="text-[11px] text-slate-400">{formatDate(action.createdAt)}</span>
-                      </div>
-                      <p className="mt-2 text-xs text-slate-600 dark:text-slate-300">{action.previewText}</p>
-                      <details className="mt-2" open={editingActionId === action.actionId || undefined}>
-                        <summary className="cursor-pointer text-xs font-medium text-primary-600 dark:text-primary-300">查看草稿内容</summary>
-                        {editingActionId === action.actionId ? (
-                          <div className="mt-2 space-y-2">
-                            <textarea
-                              value={editingActionContent}
-                              onChange={(event) => setEditingActionContent(event.target.value)}
-                              maxLength={action.toolId === 'agent.memory.save' ? 160 : action.toolId === 'interview.title.rename' ? 120 : isAgentScheduleAction(action) ? 4000 : 12000}
-                              rows={8}
-                              className="dark-input w-full resize-y rounded-lg px-3 py-2 text-xs leading-6 outline-none"
-                              aria-label={`编辑${action.title}`}
-                            />
-                            <div className="flex justify-end gap-2">
-                              <button onClick={cancelEditAgentAction} className="btn-secondary rounded-lg px-2.5 py-1.5 text-xs">取消</button>
-                              <button
-                                onClick={() => saveEditedAgentAction(action.actionId)}
-                                disabled={!editingActionContent.trim()}
-                                className="btn-primary rounded-lg px-2.5 py-1.5 text-xs disabled:opacity-50"
-                              >
-                                保存修改
-                              </button>
-                            </div>
-                          </div>
-                        ) : (
-                          <div className="mt-2 max-h-48 overflow-y-auto whitespace-pre-wrap rounded-lg bg-slate-50 p-3 text-xs leading-6 text-slate-600 dark:bg-slate-900/70 dark:text-slate-300">
-                            {action.draftContent}
-                          </div>
-                        )}
-                      </details>
-                      {action.resultSummary ? <p className={`mt-2 text-xs ${agentActionResultClass(action.status)}`}>{action.resultSummary}</p> : null}
-                      {action.resultResourceId ? (
-                        <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
-                          结果：{formatAgentActionEffect(action.resultEffect)} · {action.resultResourceType || '资源'} #{action.resultResourceId}
-                        </p>
-                      ) : null}
-                      {action.status === 'SUCCEEDED'
-                        && (action.toolId === 'practice.questions.draft' || action.toolId === 'interview.plan.draft') ? (
-                        <button
-                          type="button"
-                          onClick={() => startFollowUpInterview(action)}
-                          className="mt-3 inline-flex items-center gap-1.5 rounded-lg bg-primary-50 px-2.5 py-1.5 text-xs font-medium text-primary-700 hover:bg-primary-100 dark:bg-primary-900/30 dark:text-primary-300 dark:hover:bg-primary-900/50"
-                        >
-                          <Play className="h-3.5 w-3.5" />
-                          {action.toolId === 'interview.plan.draft' ? '按计划开始面试' : '开始专项练习'}
-                        </button>
-                      ) : null}
-                      {action.status === 'SUCCEEDED' && isAgentReportExportAction(action) ? (
-                        <button
-                          type="button"
-                          onClick={() => downloadInterviewReport(action)}
-                          className="mt-3 inline-flex items-center gap-1.5 rounded-lg bg-primary-50 px-2.5 py-1.5 text-xs font-medium text-primary-700 hover:bg-primary-100 dark:bg-primary-900/30 dark:text-primary-300 dark:hover:bg-primary-900/50"
-                        >
-                          <Download className="h-3.5 w-3.5" />
-                          下载面试报告 PDF
-                        </button>
-                      ) : null}
-                      {action.status === 'SUCCEEDED' && isAgentResumeEditAction(action) && interview?.resumeId ? (
-                        <button
-                          onClick={openResumeEditor}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 px-2.5 py-1.5 text-xs text-emerald-700 transition-colors hover:border-emerald-400 hover:bg-emerald-50 dark:border-emerald-700 dark:text-emerald-300 dark:hover:bg-emerald-900/20"
-                        >
-                          <FileText className="h-3.5 w-3.5" />
-                          打开简历编辑
-                        </button>
-                      ) : null}
-                      {action.status === 'SUCCEEDED' && isAgentScheduleAction(action) ? (
-                        <button
-                          type="button"
-                          onClick={() => navigate('/interview-schedule')}
-                          className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 px-2.5 py-1.5 text-xs text-emerald-700 transition-colors hover:border-emerald-400 hover:bg-emerald-50 dark:border-emerald-700 dark:text-emerald-300 dark:hover:bg-emerald-900/20"
-                        >
-                          <Clock3 className="h-3.5 w-3.5" />
-                          打开面试日程
-                        </button>
-                      ) : null}
-                      <div className="mt-3 flex flex-wrap items-center gap-2">
-                        <button
-                          onClick={() => void copyAgentAction(action)}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs text-slate-600 transition-colors hover:border-primary-300 hover:text-primary-600 dark:border-slate-600 dark:text-slate-300 dark:hover:text-primary-300"
-                        >
-                          <Copy className="h-3.5 w-3.5" />
-                          复制草稿
-                        </button>
-                        <button
-                          onClick={() => downloadAgentAction(action)}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs text-slate-600 transition-colors hover:border-primary-300 hover:text-primary-600 dark:border-slate-600 dark:text-slate-300 dark:hover:text-primary-300"
-                        >
-                          <Download className="h-3.5 w-3.5" />
-                          下载 Markdown
-                        </button>
-                        {action.status === 'PROPOSED' && editingActionId !== action.actionId
-                          && action.toolId !== 'interview.schedule.cancel'
-                          && action.toolId !== 'interview.schedule.update'
-                          && !isAgentResumeImportAction(action) ? (
-                          <button
-                            onClick={() => startEditAgentAction(action)}
-                            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs text-slate-600 transition-colors hover:border-primary-300 hover:text-primary-600 dark:border-slate-600 dark:text-slate-300 dark:hover:text-primary-300"
-                          >
-                            <Pencil className="h-3.5 w-3.5" />
-                            {action.toolId === 'interview.title.rename' ? '编辑名称' : action.toolId === 'agent.memory.save' ? '编辑记忆' : isAgentScheduleAction(action) ? '编辑日程' : '编辑草稿'}
-                          </button>
-                        ) : null}
-                        {actionFeedback[action.actionId] ? (
-                          <span className="text-[11px] text-emerald-600 dark:text-emerald-300">
-                            {actionFeedback[action.actionId]}
-                          </span>
-                        ) : null}
-                      </div>
-                      {action.status === 'PROPOSED' ? (
-                        <div className="mt-3 flex justify-end gap-2">
-                          <button
-                            disabled={actionBusyId !== null}
-                            onClick={() => cancelAgentAction(action.actionId)}
-                            className="btn-secondary rounded-lg px-2.5 py-1.5 text-xs disabled:cursor-not-allowed disabled:opacity-50"
-                          >
-                            {actionBusyId === action.actionId ? '处理中...' : '取消'}
-                          </button>
-                          <button
-                            disabled={actionBusyId !== null}
-                            onClick={() => confirmAgentAction(action.actionId)}
-                            className="btn-primary rounded-lg px-2.5 py-1.5 text-xs disabled:cursor-not-allowed disabled:opacity-50"
-                          >
-                            {actionBusyId === action.actionId
-                              ? '处理中...'
-                              : action.toolId === 'interview.title.rename' ? '确认应用名称'
-                                : action.toolId === 'agent.memory.save' ? '确认保存记忆'
-                                  : action.toolId === 'training.task.create' ? '确认创建任务'
-                                    : isAgentReportExportAction(action) ? '确认导出报告'
-                                      : isAgentResumeEditAction(action) ? '确认保存简历版'
-                                      : isAgentResumeImportAction(action) ? '确认导入简历'
-                                      : action.toolId === 'interview.schedule.cancel' ? '确认取消面试'
-                                      : action.toolId === 'interview.schedule.update' ? '确认修改面试'
-                                      : isAgentScheduleAction(action) ? '确认创建日程'
-                                      : '确认保存草稿'}
-                          </button>
-                        </div>
-                      ) : action.status === 'FAILED' ? (
-                        <div className="mt-3 flex justify-end">
-                          <button
-                            disabled={actionBusyId !== null}
-                            onClick={() => retryAgentAction(action.actionId)}
-                            className="inline-flex items-center gap-1.5 rounded-lg border border-amber-200 px-2.5 py-1.5 text-xs font-medium text-amber-700 hover:bg-amber-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-amber-800 dark:text-amber-300 dark:hover:bg-amber-900/20"
-                          >
-                            <RotateCcw className="h-3.5 w-3.5" />
-                            {actionBusyId === action.actionId ? '重试中...' : '重试动作'}
-                          </button>
-                        </div>
-                      ) : null}
-                    </div>
-                  ))}
-                </div>
-              ) : null}
-            </div>
-            <div className="mt-4 rounded-xl border border-slate-200 bg-white/70 p-3 dark:border-slate-700 dark:bg-slate-800/60" aria-label="Agent 训练任务">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <p className="text-xs font-semibold dark-text">训练任务</p>
-                  <p className="mt-1 text-[11px] dark-text-muted">确认 Agent 动作后，任务会进入这里；完成状态由你手动推进。</p>
-                </div>
-                {trainingTasksLoading ? <Loader2 className="h-4 w-4 animate-spin text-primary-500" /> : null}
-              </div>
-              {!trainingTasksLoading && trainingTasks.length === 0 ? (
-                <p className="mt-3 text-xs dark-text-muted">暂无训练任务。可以从任意一条 Agent 回答创建。</p>
-              ) : null}
-              {trainingTasks.length > 0 ? (
-                <div className="mt-3 space-y-2">
-                  {trainingTasks.slice(0, 8).map((task) => (
-                    <div key={task.taskId} className="rounded-lg border border-slate-100 bg-slate-50/80 p-3 dark:border-slate-700 dark:bg-slate-900/50">
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="min-w-0">
-                          <p className="text-xs font-medium dark-text">{task.title}</p>
-                          <p className="mt-1 whitespace-pre-wrap text-xs leading-5 dark-text-muted">{task.description}</p>
-                        </div>
-                        <span className="shrink-0 rounded-full bg-white px-2 py-0.5 text-[11px] text-slate-500 dark:bg-slate-800 dark:text-slate-300">
-                          {task.status === 'TODO' ? '待开始' : task.status === 'IN_PROGRESS' ? '进行中' : task.status === 'COMPLETED' ? '已完成' : '已取消'}
-                        </span>
-                      </div>
-                      {task.status === 'TODO' ? (
-                        <div className="mt-2 flex gap-2">
-                          <button
-                            type="button"
-                            disabled={trainingTaskBusyId !== null}
-                            onClick={() => startTrainingTask(task)}
-                            className="btn-primary rounded-lg px-2.5 py-1.5 text-xs disabled:opacity-50"
-                          >
-                            {trainingTaskBusyId === task.taskId ? '准备中...' : '开始专项面试'}
-                          </button>
-                          <button
-                            type="button"
-                            disabled={trainingTaskBusyId !== null}
-                            onClick={() => updateTrainingTask(task, 'CANCELLED')}
-                            className="btn-secondary rounded-lg px-2.5 py-1.5 text-xs disabled:opacity-50"
-                          >
-                            取消
-                          </button>
-                        </div>
-                      ) : task.status === 'IN_PROGRESS' ? (
-                        <div className="mt-2 flex gap-2">
-                          <button
-                            type="button"
-                            disabled={trainingTaskBusyId !== null}
-                            onClick={() => startTrainingTask(task)}
-                            className="btn-primary rounded-lg px-2.5 py-1.5 text-xs disabled:opacity-50"
-                          >
-                            继续专项面试
-                          </button>
-                          <button
-                            type="button"
-                            disabled={trainingTaskBusyId !== null}
-                            onClick={() => updateTrainingTask(task, 'COMPLETED')}
-                            className="btn-primary rounded-lg px-2.5 py-1.5 text-xs disabled:opacity-50"
-                          >
-                            标记完成
-                          </button>
-                        </div>
-                      ) : null}
-                    </div>
-                  ))}
-                </div>
-              ) : null}
-            </div>
-            </> : null}
+            {showActionManagement ? (
+              <AgentActionsView
+                interview={interview}
+                actions={actions}
+                actionsLoading={actionsLoading}
+                actionNotice={actionNotice}
+                actionBusyId={actionBusyId}
+                actionFeedback={actionFeedback}
+                editingActionId={editingActionId}
+                editingActionContent={editingActionContent}
+                scheduleDraftForm={scheduleDraftForm}
+                trainingTasks={trainingTasks}
+                trainingTasksLoading={trainingTasksLoading}
+                trainingTaskBusyId={trainingTaskBusyId}
+                onChangeScheduleDraft={setScheduleDraftForm}
+                onSaveScheduleAction={() => void saveScheduleAction()}
+                onChangeEditingActionContent={setEditingActionContent}
+                onStartEditAction={startEditAgentAction}
+                onCancelEditAction={cancelEditAgentAction}
+                onSaveEditedAction={(actionId) => void saveEditedAgentAction(actionId)}
+                onConfirmAction={(actionId) => void confirmAgentAction(actionId)}
+                onCancelAction={(actionId) => void cancelAgentAction(actionId)}
+                onRetryAction={(actionId) => void retryAgentAction(actionId)}
+                onCopyAction={(action) => void copyAgentAction(action)}
+                onDownloadAction={downloadAgentAction}
+                onStartFollowUpInterview={(action) => void startFollowUpInterview(action)}
+                onDownloadInterviewReport={(action) => void downloadInterviewReport(action)}
+                onOpenResumeEditor={openResumeEditor}
+                onOpenSchedulePage={() => navigate('/interview-schedule')}
+                onStartTrainingTask={(task) => void startTrainingTask(task)}
+                onUpdateTrainingTask={(task, status) => void updateTrainingTask(task, status)}
+              />
+            ) : null}
           </div>
         </section>
         </div>
