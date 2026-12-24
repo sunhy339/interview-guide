@@ -95,6 +95,7 @@ public class InterviewAgentService {
     private AgentRunStateService runStateService;
     private AgentRunEventService runEventService;
     private AgentRunCoordinator runCoordinator = new AgentRunCoordinator();
+    private AgentReActOrchestrator reactOrchestrator;
 
     public InterviewAgentService(
         AgentContextService agentContextService,
@@ -188,6 +189,12 @@ public class InterviewAgentService {
         if (runCoordinator != null) {
             this.runCoordinator = runCoordinator;
         }
+    }
+
+    /** 动态多轮 ReAct 工具循环编排器（可选注入，兼容历史单测）。 */
+    @Autowired(required = false)
+    void setReactOrchestrator(AgentReActOrchestrator reactOrchestrator) {
+        this.reactOrchestrator = reactOrchestrator;
     }
 
     /**
@@ -779,6 +786,8 @@ public class InterviewAgentService {
                     );
                     String loopTrace = loopResult.trace()
                         + "\nLoop 终态：" + loopResult.termination();
+                    List<AgentLoopEngine.LoopIteration> allLoopIterations =
+                        new ArrayList<>(loopResult.iterations());
                     List<AgentHistoryMessage> compactHistory = AgentHistoryPolicy.normalize(
                         historyMessages, CONTEXT_RETRY_HISTORY_CHARS, CONTEXT_RETRY_MESSAGE_CHARS
                     );
@@ -786,6 +795,41 @@ public class InterviewAgentService {
                         && intentDecision.capabilities() != null
                         && intentDecision.capabilities().contains(AgentIntentRouter.Capability.SCHEDULE)
                         ? agentIntentRouter.requiredToolName(toolIntentMessage) : null;
+                    AgentIntentRouter.ToolPolicy initialToolPolicy =
+                        agentIntentRouter.toolPolicy(intentDecision);
+                    AgentReActOrchestrator.ReActResult reactResult =
+                        reactOrchestrator != null
+                            && retryProperties.isReactLoopEnabled()
+                            && requiredTool == null
+                            && !initialToolPolicy.allowedToolNames().isEmpty()
+                            ? reactOrchestrator.execute(
+                                request.providerId(),
+                                message,
+                                context,
+                                initialToolPolicy.allowedToolNames(),
+                                agentToolContext(runTracker, userIntentMessage),
+                                runTracker,
+                                allLoopIterations.size(),
+                                () -> runCoordinator.isRemotelyCancelled(agentSessionId),
+                                null
+                            )
+                            : AgentReActOrchestrator.ReActResult.skipped("not_applicable");
+                    if (!reactResult.iterations().isEmpty()) {
+                        allLoopIterations.addAll(reactResult.iterations());
+                        recordRunTrace(
+                            runTracker,
+                            "REACT_LOOP_COMPLETED",
+                            "agent-react-loop",
+                            String.join(",", reactResult.executedTools()),
+                            reactResult.termination()
+                        );
+                    }
+                    if (!reactResult.scratchpad().isBlank()) {
+                        loopTrace = loopTrace + "\n\n" + reactResult.scratchpad()
+                            + "\nReAct 终态：" + reactResult.termination();
+                    }
+                    final boolean reactHandledTools =
+                        reactResult.draftWriteExecuted() || !reactResult.executedTools().isEmpty();
                     PromptVariant normalPrompt = buildPromptVariant(
                         context, request, message, historyMessages, safePlan, loopTrace, false,
                         intentDecision
@@ -825,10 +869,12 @@ public class InterviewAgentService {
                                     // 意图和确认校验，工具目录裁剪不是安全边界的替代品。
                                     AgentIntentRouter.ToolPolicy toolPolicy =
                                         agentIntentRouter.toolPolicy(intentDecision);
+                                    Set<String> synthesisAllowedTools = reactHandledTools
+                                        ? Set.of() : toolPolicy.allowedToolNames();
                                     ChatClient chatClient = requiredTool == null
                                         ? llmProviderRegistry.getAgentChatClient(
                                             providerId,
-                                            toolPolicy.allowedToolNames(),
+                                            synthesisAllowedTools,
                                             toolPolicy.includeSkills()
                                         )
                                         : llmProviderRegistry.getAgentChatClient(
@@ -948,7 +994,7 @@ public class InterviewAgentService {
                             AgentStreamEvent.step("planning", "completed"),
                             AgentStreamEvent.step("loop", "running")
                         ),
-                        Flux.fromIterable(loopResult.iterations())
+                        Flux.fromIterable(allLoopIterations)
                             .concatMap(iteration -> Flux.just(
                                 AgentStreamEvent.loop(iteration.iteration(), "running", iteration.action(),
                                     iteration.action(), iteration.attempts(), 0, null),

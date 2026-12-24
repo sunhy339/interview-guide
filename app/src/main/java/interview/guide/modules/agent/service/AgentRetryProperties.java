@@ -86,6 +86,14 @@ public class AgentRetryProperties {
     @Max(value = 180000, message = "Agent Loop 总超时不能超过 180000 毫秒")
     private long loopTotalTimeoutMillis = 15000;
 
+    /** 是否启用动态多轮 ReAct 工具循环（Think -> Tool -> Observe -> Reflect）。 */
+    private boolean reactLoopEnabled = true;
+
+    /** 单次运行动态 ReAct 工具循环的最大轮数。 */
+    @Min(value = 1, message = "ReAct 循环最大轮数必须大于 0")
+    @Max(value = 8, message = "ReAct 循环最大轮数不能超过 8")
+    private int reactMaxRounds = 5;
+
     /** 启动恢复扫描是否启用。 */
     private boolean recoveryEnabled = true;
 
